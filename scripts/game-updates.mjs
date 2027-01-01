@@ -134,7 +134,7 @@ const FORTNITE_OFFICIAL_FEED = 'https://www.fortnite.com/news/rss';
 const FORTNITE_GOOGLE_FEED =
   'https://news.google.com/rss/search?q=' +
   encodeURIComponent(
-    'Fortnite (patch notes OR update OR hotfix OR maintenance OR season OR winterfest OR event) site:fortnite.com/news when:45d',
+    'Fortnite (patch notes OR update OR hotfix OR maintenance OR downtime OR season OR chapter) site:fortnite.com/news when:45d',
   ) +
   '&hl=en-US&gl=US&ceid=US:en';
 const EPIC_STATUS_URL = 'https://status.epicgames.com/api/v2/summary.json';
@@ -148,7 +148,12 @@ const FORTNITE_TITLE_RE =
 const CREATIVE_CODE_RE = /\b\d{4}-\d{4}-\d{4}\b/;
 const PROMO_TITLE_RE =
   /\b(end of year sale|holiday sale|winter sale|summer sale|spring sale|fall sale|save up to|% off|discount|wishlist|merch|sale!)\b/i;
-const LOW_VALUE_TITLE_RE = /\b(banned players list|banned list|photomode contest|photo mode contest|fan art|cosplay)\b/i;
+const LOW_VALUE_TITLE_RE =
+  /\b(banned players list|banned list|photomode contest|photo mode contest|fan art|cosplay|get the latest updates)\b/i;
+// Event and holiday posts are not serious updates unless the title also says update/patch/hotfix.
+const EVENT_TITLE_RE = /\b(event|finale|winterfest|halloween|live event|concert|fest)\b/i;
+const STRONG_UPDATE_RE =
+  /\b(update|updates|patch|patches|patch notes|release notes|hotfix|maintenance|wipe|downtime|snapshot|changelog|new version|client update)\b/i;
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -500,17 +505,24 @@ async function fetchMinecraftPatchNotes() {
   const entries = Array.isArray(data?.entries) ? data.entries : [];
   const items = [];
   for (const entry of entries.slice(0, 60)) {
-    if (!entry || entry.type !== 'release') continue;
+    if (!entry || (entry.type !== 'release' && entry.type !== 'snapshot')) continue;
     const title = oneLine(entry.title);
     if (!title) continue;
+    // Upcoming feature snapshots and previews only. Skip release candidates and
+    // pre-releases of versions that are already out.
+    if (entry.type === 'snapshot' && !/\b(snapshot|preview|experimental)\b/i.test(title)) continue;
     const slug = title
       .toLowerCase()
       .replace(/[^a-z0-9]+/g, '-')
       .replace(/^-+|-+$/g, '');
+    const fallback =
+      entry.type === 'snapshot'
+        ? 'Minecraft Java Edition snapshot with upcoming features.'
+        : 'Minecraft Java Edition release notes.';
     items.push({
       title,
       link: `https://www.minecraft.net/en-us/article/${slug}`,
-      description: truncate(oneLine(entry.shortText) || 'Minecraft Java Edition release notes.', 500),
+      description: truncate(oneLine(entry.shortText) || fallback, 500),
       publishedAt: entry.date ? new Date(entry.date).toISOString() : null,
     });
   }
@@ -605,6 +617,11 @@ async function collectCandidates({ logger, nowMs }) {
                 text: '🟠 A new game patch or release is out. Auto status: Use at Risk.',
               }
             : assessToolImpact(title, description);
+
+          // Only serious update or anti-cheat posts. Normal news, sales, events
+          // and community posts are skipped for all four games.
+          if (!toolImpact.risky) continue;
+          if (EVENT_TITLE_RE.test(title) && !STRONG_UPDATE_RE.test(title)) continue;
 
           candidates.push({
             game,
@@ -979,15 +996,21 @@ async function fetchExistingLinks(token, apiBase, channelIds) {
   return links;
 }
 
-function buildPayload(candidate, channel, role) {
+function buildPayload(candidate, channel, role, { updateStatus = true } = {}) {
   const fields = [
     { name: '🎮 Game', value: truncate(candidate.game.name, 1024), inline: true },
     { name: '📡 Source', value: truncate(candidate.sourceLabel, 1024), inline: true },
   ];
   if (candidate.toolImpact) {
+    const toolText =
+      updateStatus || !candidate.toolImpact.risky
+        ? candidate.toolImpact.text
+        : candidate.toolImpact.kind === 'anti-cheat'
+          ? '⚠️ Anti-cheat or detection changes are mentioned. Check the status board.'
+          : '🟠 A game update or patch is mentioned. Check the status board.';
     fields.push({
       name: '🛡️ Tool check',
-      value: truncate(candidate.toolImpact.text, 1024),
+      value: truncate(toolText, 1024),
       inline: false,
     });
   }
@@ -1020,6 +1043,7 @@ export async function runGameUpdateCheck(options = {}) {
   ).replace(/\/+$/, '');
   const logger = options.logger ?? console;
   const dryRun = Boolean(options.dryRun);
+  const updateStatus = options.updateStatus !== false;
   const now = options.now instanceof Date ? options.now : new Date();
   const nowMs = now.getTime();
   const maxAgeHours = Number(options.maxAgeHours ?? process.env.GAME_UPDATES_MAX_AGE_HOURS ?? 336);
@@ -1113,8 +1137,11 @@ export async function runGameUpdateCheck(options = {}) {
         publishedAt: item.publishedAt,
         pingRole: item.role?.name ?? null,
         toolCheck: item.toolImpact?.text ?? null,
-        wouldMarkRisk: Boolean(item.toolImpact?.risky && STATUS_GAMES[item.channelKey]),
+        wouldMarkRisk: Boolean(
+          updateStatus && item.toolImpact?.risky && STATUS_GAMES[item.channelKey],
+        ),
       })),
+      statusChecked: updateStatus,
       statusUpdated: [],
       warnings,
     };
@@ -1128,7 +1155,9 @@ export async function runGameUpdateCheck(options = {}) {
       warnings.push(`Ping role "${UPDATE_CHANNELS[item.channelKey].roleName}" was not found; posted without a ping.`);
     }
     try {
-      const payload = buildPayload(item, UPDATE_CHANNELS[item.channelKey], item.role);
+      const payload = buildPayload(item, UPDATE_CHANNELS[item.channelKey], item.role, {
+        updateStatus,
+      });
       const sent = await discordRequest(
         token,
         apiBase,
@@ -1157,7 +1186,7 @@ export async function runGameUpdateCheck(options = {}) {
   }
 
   const statusUpdated = [];
-  if (options.updateStatus !== false) {
+  if (updateStatus) {
     // First, return old auto-orange cards to green when their window has ended.
     try {
       const reconciled = await reconcileAutoStatus({
@@ -1237,6 +1266,7 @@ export async function runGameUpdateCheck(options = {}) {
     planned: planned.length,
     posted: postedItems.length,
     items: postedItems,
+    statusChecked: updateStatus,
     statusUpdated,
     warnings,
   };
@@ -1255,7 +1285,7 @@ export function formatSummary(summary) {
       ? item.wouldMarkRisk
         ? ' [would mark Use at Risk]'
         : ''
-      : item.toolImpact?.risky
+      : summary.statusChecked !== false && item.toolImpact?.risky
         ? ' [auto: Use at Risk]'
         : '';
     lines.push(`- [${channelLabel}] ${item.game}: ${item.title}${risk}${item.link ? ` <${item.link}>` : ''}`);

@@ -19,6 +19,8 @@
  *                            minimum 60000).
  *   PORT                     Exposes GET /health on this port. Free web hosts need an
  *                            open port, and an uptime ping to /health keeps them awake.
+ *                            On Render, RENDER_EXTERNAL_URL enables a self-ping every
+ *                            5 minutes so the free service stays online for joins.
  *   GUARD_GATEWAY_URL        Test-only override for the Discord gateway URL.
  *
  * Run locally: npm run guard
@@ -481,6 +483,30 @@ process.on('SIGTERM', () => {
   process.exit(0);
 });
 
+function startKeepAwake() {
+  const selfUrl = (process.env.RENDER_EXTERNAL_URL?.trim() || '').replace(/\/+$/, '');
+  if (!selfUrl) return;
+  let pinging = false;
+  const ping = async () => {
+    if (pinging || stopping) return;
+    pinging = true;
+    try {
+      const response = await fetch(`${selfUrl}/health`, {
+        headers: { 'User-Agent': 'ExtendedGuardKeepAwake/1.0' },
+        signal: AbortSignal.timeout(15_000),
+      });
+      if (!response.ok) log(`Keep-awake ping returned HTTP ${response.status}.`);
+    } catch (error) {
+      log('Keep-awake ping failed:', error instanceof Error ? error.message : String(error));
+    } finally {
+      pinging = false;
+    }
+  };
+  log('Keep-awake self-ping enabled every 5 min.');
+  setTimeout(ping, 60_000);
+  setInterval(ping, 5 * 60_000);
+}
+
 function startHealthServer() {
   if (!port) return;
   const server = http.createServer((request, response) => {
@@ -527,4 +553,5 @@ function startHealthServer() {
 
 log(`Starting Extended guard for ${guardUrl} (intents ${intents}).`);
 startHealthServer();
+startKeepAwake();
 connect();

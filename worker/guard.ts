@@ -1279,6 +1279,11 @@ async function sendJoinWelcome(env: Env, guildId: string, user: JoinWelcomeUser)
         value: stayUpdated || 'Game updates, tool status and pings are all in the server.',
         inline: false,
       },
+      {
+        name: '📜 Rules and help',
+        value: 'Be respectful. No NSFW, scams, leaks, resale or ads. Open a private ticket with `/support` for help.',
+        inline: false,
+      },
     ],
     footer: { text: 'Extended · Member Welcome' },
     timestamp: new Date().toISOString(),
