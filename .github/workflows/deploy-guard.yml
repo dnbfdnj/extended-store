@@ -1,0 +1,47 @@
+name: Deploy guard to Render
+
+# Render can read this public repo, but pushes do not auto-trigger deploys
+# without a connected GitHub app. This workflow calls the Render API when guard
+# code changes, so the live guard stays in sync with main.
+# Set the repository secret RENDER_API_KEY (Render: Account Settings -> API Keys).
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'guard/**'
+      - 'scripts/game-updates.mjs'
+      - 'scripts/product-panels.mjs'
+      - 'package.json'
+      - 'package-lock.json'
+      - 'render.yaml'
+      - '.github/workflows/deploy-guard.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-guard
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Trigger Render deploy
+        env:
+          RENDER_API_KEY: ${{ secrets.RENDER_API_KEY }}
+          RENDER_SERVICE_ID: srv-dcs26o8m7kps73augifg
+        run: |
+          if [ -z "$RENDER_API_KEY" ]; then
+            echo "Repository secret RENDER_API_KEY is not set."
+            exit 1
+          fi
+          curl --fail --silent --show-error --max-time 60 \
+            -X POST "https://api.render.com/v1/services/$RENDER_SERVICE_ID/deploys" \
+            -H "Authorization: Bearer $RENDER_API_KEY" \
+            -H "Content-Type: application/json" \
+            -d '{"clearCache":"do_not_clear"}'
+          echo

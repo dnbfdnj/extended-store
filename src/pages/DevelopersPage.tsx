@@ -147,7 +147,7 @@ export default function DevelopersPage() {
     {
       label: 'GitHub repo',
       url: GITHUB_REPO,
-      note: 'Source code on main. Render auto-deploys the guard from this repo.',
+      note: 'Source code on main. Guard changes deploy to Render through GitHub Actions.',
       tag: 'Live',
     },
     {

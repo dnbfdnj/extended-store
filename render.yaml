@@ -9,7 +9,9 @@
 #   - Exposes GET /health on the service port (includes game update status).
 #
 # Live service: extended-guard at https://extended-guard.onrender.com.
-# It auto-deploys from the public GitHub repo dnbfdnj/extended-store (branch main).
+# Source: public GitHub repo dnbfdnj/extended-store (branch main).
+# The GitHub Actions workflow .github/workflows/deploy-guard.yml calls the Render
+# API to redeploy the guard when guard code changes on main.
 #
 # Setup / rebuild:
 #   1. In Render: New -> Blueprint, pick the repository (or use the live service).
