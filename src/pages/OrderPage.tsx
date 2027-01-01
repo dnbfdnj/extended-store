@@ -95,6 +95,10 @@ function OrderDetails({ order, token }: { order: PublicOrder; token: string }) {
                 <strong>{formatMoney(order.amountCents, order.currency)}</strong>
               </div>
             </div>
+            <p className="key-note">
+              Use this key in the Extended loader. It locks to one PC on the first login. Need to
+              move to a new PC? Open a support ticket and staff can reset your device.
+            </p>
           </section>
 
           {config.discordConfigured ? (

@@ -188,7 +188,7 @@ const roleOrder = [
   'robloxUpdates',
 ];
 
-// Compact layout: 6 categories, 13 text channels, 1 voice channel.
+// Compact layout: 6 categories, 15 text channels, 1 voice channel.
 const categoryDefs = [
   { key: 'info', name: '📢・INFORMATION', legacyName: '📢 INFORMATION', access: 'info' },
   { key: 'store', name: '🛒・STORE', access: 'members' },
@@ -222,6 +222,7 @@ const textDefs = [
 
   // 🛠️ STAFF
   { key: 'staff', name: '🛠️・staff', type: TEXT, parent: 'staffArea', topic: 'Staff chat, support tickets, order alerts and guard logs.' },
+  { key: 'devhub', name: '🧑‍💻・developer', type: TEXT, parent: 'staffArea', topic: 'Staff-only developer links: owner console, license API, C++ loader code, GitHub, Render, Netlify, Stripe and Discord.' },
 ];
 
 const voiceDefs = [
@@ -723,6 +724,51 @@ function buildMessagePayloads(channelIds, products = {}) {
           { footer: 'Extended · Staff' },
         ),
       ],
+      allowed_mentions: { parse: [] },
+    },
+    devhub: {
+      embeds: [
+        embed(
+          '🧑‍💻 Developer hub',
+          'Private developer links for staff. Never share tokens, license keys, `.env.local` or secret files.\n\nThe store, owner console and license API are live. Use the buttons below to jump to the dev guide, C++ loader files and dashboards.',
+          {
+            footer: 'Extended · Developer Hub',
+            fields: [
+              {
+                name: '🌐 Web',
+                value: `[Store](${storeUrl})\n[Owner console](${storeUrl}/admin)\n[Developer hub + license API](${storeUrl}/developers)`,
+                inline: true,
+              },
+              {
+                name: '🧑‍💻 C++ loader',
+                value: `[extended_auth.hpp](${storeUrl}/developer/extended_auth.hpp)\n[main.cpp](${storeUrl}/developer/main.cpp)\n[License API docs](${storeUrl}/developers#license-api)`,
+                inline: true,
+              },
+              {
+                name: '🔑 Key system',
+                value: 'Admin → **Keys**: copy any key or its C++ code, reset the device, revoke or restore.\nAPI: `POST /api/auth/login`, `/api/auth/check`, `/api/auth/logout`.\nOne paid order = one key. One PC per key. Expiry starts at payment.',
+                inline: false,
+              },
+              {
+                name: '📦 Source and hosting',
+                value: `[GitHub repo](https://github.com/dnbfdnj/extended-store) (setup pending)\n[Render dashboard](https://dashboard.render.com) (setup pending)\n[Netlify site](https://app.netlify.com/sites/extended-store)\n[Backend worker](https://veyra-store-n9ftbx-preview.freebuff.site)`,
+                inline: true,
+              },
+              {
+                name: '💳 Payments and bot',
+                value: `[Stripe test keys](https://dashboard.stripe.com/test/apikeys)\n[Stripe live keys](https://dashboard.stripe.com/apikeys)\n[Discord Developer Portal](https://discord.com/developers/applications/1587773739976761467)\n[Discord server invite](${process.env.DISCORD_INVITE_URL?.trim() || 'https://discord.gg/3jQvDmM29V'})`,
+                inline: true,
+              },
+            ],
+          },
+        ),
+      ],
+      components: linkRow([
+        { label: 'Developer hub', url: `${storeUrl}/developers` },
+        { label: 'Owner console', url: `${storeUrl}/admin` },
+        { label: 'C++ header', url: `${storeUrl}/developer/extended_auth.hpp` },
+        { label: 'C++ example', url: `${storeUrl}/developer/main.cpp` },
+      ]),
       allowed_mentions: { parse: [] },
     },
     verify: {

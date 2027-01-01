@@ -1,6 +1,7 @@
 export interface AppConfig {
   paymentsMode: 'stripe' | 'demo';
   checkoutOpen: boolean;
+  stripeTestMode?: boolean;
   discordConfigured: boolean;
   discordInviteUrl: string | null;
   storeUrl: string;
@@ -102,6 +103,7 @@ export interface AdminOrder {
   email: string;
   product_id: number;
   product_name: string;
+  product_slug?: string | null;
   tier_label: string;
   amount_cents: number;
   currency: string;
@@ -110,6 +112,12 @@ export interface AdminOrder {
   provider_session_id: string | null;
   provider_payment_id: string | null;
   license_key: string | null;
+  license_days: number | null;
+  license_expires_at: string | null;
+  license_status: 'active' | 'revoked';
+  license_hwid: string | null;
+  license_activated_at: string | null;
+  license_last_seen_at: string | null;
   link_code: string | null;
   linkCode: string;
   discord_user_id: string | null;
@@ -380,6 +388,38 @@ export function statusLabel(status: string): string {
     closed: 'Closed',
   };
   return labels[status] ?? status;
+}
+
+export type LicenseState = 'active' | 'unused' | 'expired' | 'revoked';
+
+export function licenseState(
+  order: Pick<AdminOrder, 'license_status' | 'license_expires_at' | 'license_activated_at'>,
+  now = Date.now(),
+): LicenseState {
+  if (order.license_status === 'revoked') return 'revoked';
+  if (order.license_expires_at) {
+    const expires = Date.parse(order.license_expires_at);
+    if (Number.isFinite(expires) && expires <= now) return 'expired';
+  }
+  if (!order.license_activated_at) return 'unused';
+  return 'active';
+}
+
+export function licenseDaysLeft(expiresAt: string | null, now = Date.now()): number | null {
+  if (!expiresAt) return null;
+  const expires = Date.parse(expiresAt);
+  if (!Number.isFinite(expires)) return null;
+  return Math.max(0, Math.ceil((expires - now) / 86_400_000));
+}
+
+export function licenseStateLabel(state: LicenseState): string {
+  const labels: Record<LicenseState, string> = {
+    active: 'Active',
+    unused: 'Unused',
+    expired: 'Expired',
+    revoked: 'Revoked',
+  };
+  return labels[state];
 }
 
 export async function copyText(value: string): Promise<void> {

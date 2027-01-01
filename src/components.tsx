@@ -190,6 +190,7 @@ export function SiteFooter() {
         <div className="footer-col">
           <span className="footer-title">Owner</span>
           <Link to="/admin">Admin console</Link>
+          <Link to="/developers">Developer hub</Link>
           <Link to="/">Store home</Link>
         </div>
       </div>

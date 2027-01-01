@@ -13,6 +13,7 @@ import {
   StatusBadge,
 } from '../components';
 import GuardTab from './GuardTab';
+import KeysTab from './KeysTab';
 import {
   ApiError,
   api,
@@ -29,7 +30,7 @@ import {
   type TicketMessage,
 } from '../lib';
 
-type Tab = 'overview' | 'orders' | 'support' | 'guard' | 'catalog';
+type Tab = 'overview' | 'orders' | 'keys' | 'support' | 'guard' | 'catalog';
 type AuthState = 'checking' | 'login' | 'authed';
 type TicketFilter = 'all' | 'open' | 'in_progress' | 'closed';
 
@@ -629,6 +630,7 @@ export default function AdminPage() {
   const stats = data?.stats;
   const tickets = data?.tickets ?? [];
   const orders = data?.orders ?? [];
+  const licenseCount = orders.filter((order) => order.status === 'paid' && Boolean(order.license_key)).length;
   const openTickets = tickets.filter((ticket) => ticket.status !== 'closed');
   const filteredOrders = orders.filter((order) => {
     const query = orderSearch.trim().toLowerCase();
@@ -656,6 +658,9 @@ export default function AdminPage() {
             <span className="admin-tag">OWNER CONSOLE</span>
           </div>
           <div className="admin-top-actions">
+            <Link to="/developers" className="btn btn-ghost btn-small">
+              Dev hub <ArrowUpRight size={15} />
+            </Link>
             <Link to="/" className="btn btn-ghost btn-small">
               View store <ArrowUpRight size={15} />
             </Link>
@@ -677,6 +682,7 @@ export default function AdminPage() {
             [
               ['overview', 'Overview'],
               ['orders', `Orders${orders.length ? ` (${orders.length})` : ''}`],
+              ['keys', `Keys${licenseCount ? ` (${licenseCount})` : ''}`],
               ['support', `Support${openTickets.length ? ` (${openTickets.length})` : ''}`],
               ['guard', 'Server Guard'],
               ['catalog', 'Catalog'],
@@ -834,6 +840,13 @@ export default function AdminPage() {
               <OrdersTable orders={filteredOrders} />
             </section>
           </div>
+        ) : tab === 'keys' ? (
+          <KeysTab
+            orders={orders}
+            storeUrl={integrations.storeUrl}
+            onRefresh={() => loadData(true)}
+            onSessionLost={handleSessionLost}
+          />
         ) : tab === 'support' ? (
           <div className="admin-tab-body">
             <div className="admin-heading">

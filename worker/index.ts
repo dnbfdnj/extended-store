@@ -68,6 +68,14 @@ import {
   postVerificationPanel,
 } from './verify';
 import { drawDueGiveaways, listPublicGiveaways } from './giveaways';
+import {
+  applyLicenseAdminAction,
+  licenseCheck,
+  licenseLogin,
+  licenseLogout,
+  type LicenseAdminAction,
+  type LicenseResult,
+} from './license';
 import type { Env, OrderWithProduct, Product, TicketMessage } from './types';
 
 const app = new Hono<{ Bindings: Env }>();
@@ -90,6 +98,23 @@ function fail(status: number, error: string): Response {
     status,
     headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' },
   });
+}
+
+function licenseResponse(result: LicenseResult): Response {
+  return new Response(JSON.stringify(result.body), {
+    status: result.status,
+    headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' },
+  });
+}
+
+function requestIp(c: Context<{ Bindings: Env }>): string {
+  // Behind Netlify the Cloudflare socket IP is the proxy, so read the real client first.
+  return (
+    c.req.header('x-nf-client-connection-ip')?.trim() ||
+    c.req.header('x-forwarded-for')?.split(',')[0]?.trim() ||
+    c.req.header('cf-connecting-ip')?.trim() ||
+    'local'
+  );
 }
 
 async function readJson<T>(c: Context): Promise<T | null> {
@@ -176,6 +201,10 @@ function isSameOriginRequest(request: Request, env: Env): boolean {
     const forwardedProto = request.headers.get('x-forwarded-proto')?.split(',')[0]?.trim();
     const proto = forwardedProto || requestUrl.protocol.replace(':', '');
     if (host && parsed.host === host && parsed.protocol === `${proto}:`) return true;
+    // Some reverse proxies rewrite Host and drop X-Forwarded-Host. Browsers set
+    // this header themselves and pages cannot forge it, so a same-origin page
+    // is still a same-origin request.
+    if (request.headers.get('sec-fetch-site') === 'same-origin') return true;
     const publicOrigin = env.PUBLIC_APP_URL?.trim().replace(/\/+$/, '');
     if (publicOrigin && origin === publicOrigin) return true;
     return false;
@@ -205,6 +234,7 @@ app.get('/api/config', (c) => {
   return c.json({
     paymentsMode: mode,
     checkoutOpen: checkoutOpen(env),
+    stripeTestMode: Boolean(env.STRIPE_SECRET_KEY?.trim().startsWith('sk_test_')),
     discordConfigured,
     discordInviteUrl: safeInviteUrl(env),
     storeUrl: appBase(env, origin),
@@ -429,6 +459,27 @@ app.post('/api/verify/complete', async (c) => {
   return c.json(result);
 });
 
+// License key system for the loader. Keys come from paid orders, so the store
+// and the loader always read the same license record.
+app.post('/api/auth/login', async (c) => {
+  const body = await readJson<{ key?: unknown; hwid?: unknown; product?: unknown }>(c);
+  if (!body) return fail(400, 'Invalid request.');
+  const result = await licenseLogin(c.env, body, requestIp(c));
+  return licenseResponse(result);
+});
+
+app.post('/api/auth/check', async (c) => {
+  const body = await readJson<{ sessionToken?: unknown; hwid?: unknown }>(c);
+  if (!body) return fail(400, 'Invalid request.');
+  return licenseResponse(await licenseCheck(c.env, body));
+});
+
+app.post('/api/auth/logout', async (c) => {
+  const body = await readJson<{ sessionToken?: unknown }>(c);
+  if (!body) return fail(400, 'Invalid request.');
+  return licenseResponse(await licenseLogout(c.env, body));
+});
+
 app.post('/api/guard/giveaways/draw', async (c) => {
   const expected = c.env.GUARD_TOKEN?.trim();
   if (!expected) return fail(503, 'Guard listener is not configured.');
@@ -503,10 +554,7 @@ app.post('/api/admin/login', async (c) => {
   const password = typeof body?.password === 'string' ? body.password : '';
   if (!password) return fail(400, 'Enter the admin password.');
 
-  const ip =
-    c.req.header('cf-connecting-ip') ??
-    c.req.header('x-forwarded-for')?.split(',')[0]?.trim() ??
-    'local';
+  const ip = requestIp(c);
   const now = Date.now();
   const row = await c.env.DB.prepare('SELECT * FROM login_attempts WHERE ip = ?')
     .bind(ip)
@@ -741,6 +789,17 @@ app.post('/api/admin/guard/scan', async (c) => {
   } catch (error) {
     return fail(502, error instanceof Error ? error.message : 'Could not scan the audit log.');
   }
+});
+
+app.patch('/api/admin/licenses/:key', async (c) => {
+  const body = await readJson<{ action?: unknown }>(c);
+  const action = body?.action;
+  if (action !== 'revoke' && action !== 'restore' && action !== 'reset-hwid') {
+    return fail(400, 'Choose a valid license action.');
+  }
+  const result = await applyLicenseAdminAction(c.env.DB, c.req.param('key'), action as LicenseAdminAction);
+  if (!result.ok) return fail(result.status, result.error);
+  return c.json({ ok: true, message: result.message, order: adminOrder(result.order) });
 });
 
 app.patch('/api/admin/products/:id', async (c) => {

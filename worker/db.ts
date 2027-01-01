@@ -63,6 +63,12 @@ const SCHEMA = [
     provider_session_id TEXT,
     provider_payment_id TEXT,
     license_key TEXT UNIQUE,
+    license_days INTEGER,
+    license_expires_at TEXT,
+    license_status TEXT NOT NULL DEFAULT 'active',
+    license_hwid TEXT,
+    license_activated_at TEXT,
+    license_last_seen_at TEXT,
     link_code TEXT UNIQUE,
     discord_user_id TEXT,
     discord_username TEXT,
@@ -141,6 +147,24 @@ const SCHEMA = [
   `CREATE TABLE IF NOT EXISTS login_attempts (
     ip TEXT PRIMARY KEY,
     attempts INTEGER NOT NULL DEFAULT 0,
+    first_at TEXT NOT NULL,
+    locked_until TEXT
+  )`,
+  `CREATE TABLE IF NOT EXISTS license_sessions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_hash TEXT NOT NULL UNIQUE,
+    license_key TEXT NOT NULL,
+    hwid TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    last_seen_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    revoked INTEGER NOT NULL DEFAULT 0
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_license_sessions_key ON license_sessions(license_key)`,
+  `CREATE INDEX IF NOT EXISTS idx_license_sessions_expires ON license_sessions(expires_at)`,
+  `CREATE TABLE IF NOT EXISTS license_attempts (
+    ip TEXT PRIMARY KEY,
+    failures INTEGER NOT NULL DEFAULT 0,
     first_at TEXT NOT NULL,
     locked_until TEXT
   )`,
@@ -379,6 +403,8 @@ export function ensureSchema(db: D1Database): Promise<void> {
 async function initSchema(db: D1Database): Promise<void> {
   await db.batch(SCHEMA.map((statement) => db.prepare(statement)));
   await ensureProductPriceColumn(db);
+  await ensureOrderLicenseColumns(db);
+  await migrateOrderLicenses(db);
 
   // Carry databases created before the rebrand over to the Extended name.
   await db.batch([
@@ -578,6 +604,120 @@ async function ensureProductPriceColumn(db: D1Database): Promise<void> {
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     if (!/duplicate column/i.test(message)) throw error;
+  }
+}
+
+// 0 means the license never expires (lifetime or one-time).
+export function licenseDaysForPlan(plan: { slug?: string | null; label?: string | null; duration_label?: string | null }): number {
+  const slug = (plan.slug ?? '').trim().toLowerCase();
+  const fixed: Record<string, number> = {
+    '1-day': 1,
+    '3-day': 3,
+    '1-week': 7,
+    '2-week': 14,
+    monthly: 30,
+    lifetime: 0,
+    'one-time': 0,
+  };
+  if (slug in fixed) return fixed[slug];
+  return licenseDaysFromLabel(`${plan.label ?? ''} ${plan.duration_label ?? ''}`);
+}
+
+function licenseDaysFromLabel(label: string): number {
+  const text = label.toLowerCase();
+  if (/lifetime|one-time|never/.test(text)) return 0;
+  if (/2\s*weeks?/.test(text)) return 14;
+  if (/1\s*week|week/.test(text)) return 7;
+  if (/month/.test(text)) return 30;
+  if (/year/.test(text)) return 365;
+  // Handles labels such as "1 Day", "3 Days", "90-DAY" and "30 days".
+  const dayMatch = text.match(/(\d+)\s*[- ]?\s*days?\b/);
+  if (dayMatch) {
+    const days = Number(dayMatch[1]);
+    if (Number.isFinite(days) && days > 0) return Math.min(3650, days);
+  }
+  // Legacy plans with an unknown label fall back to one month instead of never expiring.
+  return 30;
+}
+
+async function ensureOrderLicenseColumns(db: D1Database): Promise<void> {
+  const info = await db.prepare('PRAGMA table_info(orders)').all<{ name?: string }>();
+  const existing = new Set((info.results ?? []).map((column) => String(column.name ?? '')));
+  const columns: Array<[string, string]> = [
+    ['license_days', 'INTEGER'],
+    ['license_expires_at', 'TEXT'],
+    ['license_status', "TEXT NOT NULL DEFAULT 'active'"],
+    ['license_hwid', 'TEXT'],
+    ['license_activated_at', 'TEXT'],
+    ['license_last_seen_at', 'TEXT'],
+  ];
+  for (const [name, definition] of columns) {
+    if (existing.has(name)) continue;
+    try {
+      await db.prepare(`ALTER TABLE orders ADD COLUMN ${name} ${definition}`).run();
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      if (!/duplicate column/i.test(message)) throw error;
+    }
+  }
+}
+
+async function migrateOrderLicenses(db: D1Database): Promise<void> {
+  const marker = await db
+    .prepare(`INSERT OR IGNORE INTO schema_migrations (id, applied_at) VALUES ('20270101_license_system', ?)`)
+    .bind(nowIso())
+    .run();
+  if (Number(marker.meta.changes ?? 0) === 1) {
+    // Fill license term and expiry for paid orders issued before the key system existed.
+    const rows = await db
+      .prepare(
+        `SELECT id, tier_label, paid_at, license_days, license_expires_at
+         FROM orders WHERE license_key IS NOT NULL AND status = 'paid'`,
+      )
+      .all<{
+        id: number;
+        tier_label: string | null;
+        paid_at: string | null;
+        license_days: number | null;
+        license_expires_at: string | null;
+      }>();
+    for (const row of rows.results ?? []) {
+      const days =
+        row.license_days === null || row.license_days === undefined
+          ? licenseDaysFromLabel(row.tier_label ?? '')
+          : Number(row.license_days);
+      let expiresAt = row.license_expires_at ?? null;
+      if (!expiresAt && days > 0 && row.paid_at) {
+        const paidMs = Date.parse(row.paid_at);
+        if (Number.isFinite(paidMs)) expiresAt = new Date(paidMs + days * 86_400_000).toISOString();
+      }
+      await db
+        .prepare(
+          `UPDATE orders SET license_days = ?, license_expires_at = COALESCE(license_expires_at, ?) WHERE id = ?`,
+        )
+        .bind(days, expiresAt, row.id)
+        .run();
+    }
+  }
+
+  // Repair legacy 90-day keys that the first backfill gave a 30-day term.
+  const legacyMarker = await db
+    .prepare(`INSERT OR IGNORE INTO schema_migrations (id, applied_at) VALUES ('20270101_license_legacy_days', ?)`)
+    .bind(nowIso())
+    .run();
+  if (Number(legacyMarker.meta.changes ?? 0) === 1) {
+    await db
+      .prepare(
+        `UPDATE orders
+         SET license_days = 90,
+             license_expires_at = CASE
+               WHEN paid_at IS NOT NULL THEN strftime('%Y-%m-%dT%H:%M:%fZ', paid_at, '+90 days')
+               ELSE license_expires_at
+             END
+         WHERE license_key IS NOT NULL AND status = 'paid' AND license_days = 30
+           AND (UPPER(tier_label) LIKE '%90-DAY%' OR UPPER(tier_label) LIKE '%90 DAY%')`,
+      )
+      .run();
   }
 }
 
@@ -804,8 +944,8 @@ export async function createOrder(
     .prepare(
       `INSERT INTO orders
         (order_ref, access_token, email, product_id, product_name, tier_label,
-         amount_cents, currency, status, provider, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)`,
+         amount_cents, currency, status, provider, license_days, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?)`,
     )
     .bind(
       orderRef,
@@ -817,6 +957,7 @@ export async function createOrder(
       plan.price_cents,
       plan.currency || product.currency,
       provider,
+      licenseDaysForPlan(plan),
       createdAt,
     )
     .run();
@@ -834,7 +975,8 @@ export async function cancelOrder(db: D1Database, orderId: number): Promise<void
     .run();
 }
 
-const ORDER_JOIN = `SELECT o.*, p.download_url AS download_url, p.fulfillment_note AS fulfillment_note
+const ORDER_JOIN = `SELECT o.*, p.download_url AS download_url, p.fulfillment_note AS fulfillment_note,
+    p.slug AS product_slug
   FROM orders o LEFT JOIN products p ON p.id = o.product_id`;
 
 export async function getOrderByRef(db: D1Database, ref: string): Promise<OrderWithProduct | null> {
@@ -850,6 +992,10 @@ export async function getOrderBySession(db: D1Database, sessionId: string): Prom
 
 export async function getOrderByLinkCode(db: D1Database, code: string): Promise<OrderWithProduct | null> {
   return db.prepare(`${ORDER_JOIN} WHERE o.link_code = ?`).bind(code).first<OrderWithProduct>();
+}
+
+export async function getOrderByLicenseKey(db: D1Database, key: string): Promise<OrderWithProduct | null> {
+  return db.prepare(`${ORDER_JOIN} WHERE o.license_key = ?`).bind(key).first<OrderWithProduct>();
 }
 
 export async function getOrderById(db: D1Database, id: number): Promise<OrderWithProduct | null> {
@@ -889,15 +1035,23 @@ export async function markOrderPaid(
     (await uniqueCode(db, 'orders', 'license_key', 'EXTD-', 16, 4));
   const linkCode = existing.link_code ?? (await uniqueCode(db, 'orders', 'link_code', '', 8));
   const paidAt = nowIso();
+  const days =
+    existing.license_days === null || existing.license_days === undefined
+      ? licenseDaysFromLabel(existing.tier_label ?? '')
+      : Number(existing.license_days);
+  const expiresAt =
+    existing.license_expires_at ??
+    (days > 0 ? new Date(Date.parse(paidAt) + days * 86_400_000).toISOString() : null);
 
   const result = await db
     .prepare(
       `UPDATE orders
        SET status = 'paid', license_key = ?, link_code = ?, paid_at = ?,
+           license_days = ?, license_expires_at = ?, license_status = 'active',
            provider_payment_id = COALESCE(?, provider_payment_id)
        WHERE id = ? AND status != 'paid'`,
     )
-    .bind(licenseKey, linkCode, paidAt, paymentId ?? null, orderId)
+    .bind(licenseKey, linkCode, paidAt, days, expiresAt, paymentId ?? null, orderId)
     .run();
 
   const changed = Number(result.meta.changes ?? 0) > 0;

@@ -73,6 +73,12 @@ export interface OrderRow {
   provider_session_id: string | null;
   provider_payment_id: string | null;
   license_key: string | null;
+  license_days: number | null;
+  license_expires_at: string | null;
+  license_status: 'active' | 'revoked';
+  license_hwid: string | null;
+  license_activated_at: string | null;
+  license_last_seen_at: string | null;
   link_code: string | null;
   discord_user_id: string | null;
   discord_username: string | null;
@@ -83,6 +89,7 @@ export interface OrderRow {
 export interface OrderWithProduct extends OrderRow {
   download_url: string | null;
   fulfillment_note: string | null;
+  product_slug: string | null;
 }
 
 export interface TicketRow {

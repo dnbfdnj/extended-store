@@ -5,6 +5,7 @@ import { ConfigProvider } from './config';
 import { getSeasonalTheme } from './seasonal';
 import AdminPage from './pages/AdminPage';
 import Checkout from './pages/Checkout';
+import DevelopersPage from './pages/DevelopersPage';
 import Home from './pages/Home';
 import OrderPage, { OrderSuccess } from './pages/OrderPage';
 import SupportPage from './pages/SupportPage';
@@ -129,6 +130,14 @@ export default function App() {
             element={
               <StoreRoute>
                 <VerifyPage />
+              </StoreRoute>
+            }
+          />
+          <Route
+            path="/developers"
+            element={
+              <StoreRoute>
+                <DevelopersPage />
               </StoreRoute>
             }
           />

@@ -4,6 +4,7 @@ import type { AppConfig } from './lib';
 const fallbackConfig: AppConfig = {
   paymentsMode: 'demo',
   checkoutOpen: false,
+  stripeTestMode: false,
   discordConfigured: false,
   discordInviteUrl: null,
   storeUrl: '',
