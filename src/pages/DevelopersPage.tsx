@@ -153,7 +153,7 @@ export default function DevelopersPage() {
     {
       label: 'GitHub Actions',
       url: `${GITHUB_REPO}/actions`,
-      note: 'Keep-awake ping every 5 minutes and the backup game update poster.',
+      note: 'Keep-awake ping every 5 minutes and manual game update backup runs.',
       tag: 'Live',
     },
     {

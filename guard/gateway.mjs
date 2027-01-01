@@ -65,7 +65,12 @@ let lastError = '';
 let stopping = false;
 let reconnectAttempts = 0;
 let connectedAt = null;
+let disconnectedSince = null;
 let lastHeartbeatAt = null;
+const healthStartedAt = Date.now();
+// /health stays 200 for one minute after start or a disconnect (deploy checks,
+// short gateway resumes). After that an offline bot reports HTTP 503.
+const HEALTH_GRACE_MS = 60_000;
 let gameUpdateTimer = null;
 let gameUpdateStarted = false;
 let gameUpdateRunning = false;
@@ -196,6 +201,7 @@ function handleDispatch(event) {
     reconnectAttempts = 0;
     lastError = '';
     connectedAt = new Date().toISOString();
+    disconnectedSince = null;
     log(`Connected as ${botUser?.username ?? 'bot'} (${botUser?.id ?? 'unknown id'}) with intents ${intents}.`);
     if (botUser?.id) void sendHeartbeat();
     startGameUpdates();
@@ -317,6 +323,7 @@ function connect() {
   socket.on('close', (code, reason) => {
     clearHeartbeat();
     connectedAt = null;
+    if (disconnectedSince === null) disconnectedSince = Date.now();
     const text = reason?.toString?.() ?? '';
     log(`Gateway closed (${code}${text ? `: ${text.slice(0, 120)}` : ''}).`);
     if (stopping) return;
@@ -486,10 +493,15 @@ function startHealthServer() {
       response.end('Not found');
       return;
     }
+    const online = Boolean(socket && socket.readyState === WebSocket.OPEN && botUser);
+    const offlineForMs = online ? 0 : Date.now() - (disconnectedSince ?? healthStartedAt);
+    const healthy = online || offlineForMs < HEALTH_GRACE_MS;
     const body = JSON.stringify({
-      ok: true,
+      ok: healthy,
       service: 'extended-guard',
-      online: Boolean(socket && socket.readyState === WebSocket.OPEN && botUser),
+      online,
+      starting: !online && healthy,
+      offlineForSeconds: online ? 0 : Math.round(offlineForMs / 1000),
       bot: botUser ? { id: botUser.id, username: botUser.username } : null,
       intents,
       connectedAt,
@@ -499,7 +511,7 @@ function startHealthServer() {
       gameUpdates: gameUpdatesState,
       giveaways: giveawayState,
     });
-    response.writeHead(200, {
+    response.writeHead(healthy ? 200 : 503, {
       'Content-Type': 'application/json; charset=utf-8',
       'Cache-Control': 'no-store',
     });

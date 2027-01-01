@@ -1,12 +1,11 @@
 name: Post game updates
 
-# Backup free runner for the game update auto-poster.
-# The live guard on Render also checks feeds every 10 minutes. Both use the
-# recent Discord messages as the "already posted" list, so they do not double-post.
+# Manual backup runner for the game update auto-poster.
+# The live guard on Render checks feeds every 10 minutes and draws giveaways.
+# Run this workflow by hand if the guard is offline. It uses the recent Discord
+# messages as the "already posted" list, so it does not double-post.
 
 on:
-  schedule:
-    - cron: '*/10 * * * *'
   workflow_dispatch:
 
 permissions:

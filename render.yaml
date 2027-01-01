@@ -20,8 +20,9 @@
 #   3. Free services sleep after 15 minutes without traffic. The GitHub Actions
 #      workflow .github/workflows/keep-awake.yml calls /health every 5 minutes.
 #      The repository variable RENDER_URL is set to the live guard URL.
-#      The repository secrets DISCORD_BOT_TOKEN and GUARD_TOKEN enable the backup
-#      game update workflow in .github/workflows/game-updates.yml.
+#      The repository secrets DISCORD_BOT_TOKEN and GUARD_TOKEN enable manual backup
+#      runs of .github/workflows/game-updates.yml (the live guard already checks feeds
+#      every 10 minutes and draws giveaways).
 #
 # Optional: to assign the Unverified role on join, turn on Server Members Intent in
 # the Discord Developer Portal (Bot -> Privileged Gateway Intents), then add
