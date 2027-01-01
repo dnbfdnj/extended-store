@@ -1,8 +1,9 @@
 /**
  * Extended game update auto-poster.
  *
- * Watches free news feeds for Fortnite, Rust, Minecraft and Roblox, then posts
- * new items to the single #game-updates channel with the matching ping role.
+ * Watches free news feeds for Fortnite, Rust, Minecraft and Roblox only, then
+ * posts new items to the single #game-updates channel with the matching ping role.
+ * Other games are ignored on purpose.
  * Recent Discord messages are used as the "already posted" list, so it keeps
  * working after restarts and on stateless hosts such as GitHub Actions.
  *
@@ -51,8 +52,8 @@ export const UPDATE_CHANNELS = {
 
 /**
  * Game list. channel is the status card and ping role key for the game.
- * All posts go to #game-updates. The list is short on purpose: only the games
- * the store sells. Edit GAMES to change it.
+ * Only these four games the store sells are tracked: Fortnite, Rust, Minecraft
+ * and Roblox. Every other game is ignored. All posts go to #game-updates.
  */
 export const GAMES = [
   {
@@ -133,7 +134,7 @@ const FORTNITE_OFFICIAL_FEED = 'https://www.fortnite.com/news/rss';
 const FORTNITE_GOOGLE_FEED =
   'https://news.google.com/rss/search?q=' +
   encodeURIComponent(
-    'intitle:Fortnite (patch notes OR update OR hotfix OR maintenance OR season OR winterfest OR event) site:fortnite.com when:45d',
+    'Fortnite (patch notes OR update OR hotfix OR maintenance OR season OR winterfest OR event) site:fortnite.com/news when:45d',
   ) +
   '&hl=en-US&gl=US&ceid=US:en';
 const EPIC_STATUS_URL = 'https://status.epicgames.com/api/v2/summary.json';
@@ -1021,9 +1022,9 @@ export async function runGameUpdateCheck(options = {}) {
   const dryRun = Boolean(options.dryRun);
   const now = options.now instanceof Date ? options.now : new Date();
   const nowMs = now.getTime();
-  const maxAgeHours = Number(options.maxAgeHours ?? process.env.GAME_UPDATES_MAX_AGE_HOURS ?? 168);
+  const maxAgeHours = Number(options.maxAgeHours ?? process.env.GAME_UPDATES_MAX_AGE_HOURS ?? 336);
   const maxPerChannel = Number(
-    options.maxPerChannel ?? process.env.GAME_UPDATES_MAX_PER_CHANNEL ?? 2,
+    options.maxPerChannel ?? process.env.GAME_UPDATES_MAX_PER_CHANNEL ?? 1,
   );
   const riskHours = resolveRiskHours(options.riskHours);
   const guildIdInput = (options.guildId ?? process.env.DISCORD_GUILD_ID ?? '').trim();
@@ -1066,6 +1067,7 @@ export async function runGameUpdateCheck(options = {}) {
     [...new Set(Object.values(channelMap).map((channel) => channel.id))],
   );
 
+  // Only planned items for the four store games: Fortnite, Rust, Minecraft, Roblox.
   const maxAgeMs = maxAgeHours * 60 * 60 * 1000;
   const usedLinks = new Set(existingLinks);
   const usedTitles = new Set();

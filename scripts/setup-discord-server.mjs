@@ -699,7 +699,7 @@ function buildMessagePayloads(channelIds, products = {}) {
       embeds: [
         embed(
           '🎮 Game updates',
-          `**All game updates and patch notes** are posted here automatically:\n> • Fortnite\n> • Rust\n> • Minecraft\n> • Roblox\n\nCheck <#${channelIds.status}> for tool status. It updates itself: green by default, orange for 24 hours after a new patch or game update, then green again.\n\nNon-update news does not change the status. Patch notes and game updates flag that game for a check.\n\n**Want pings?** Pick roles in <#${channelIds.gamePings}>. Each game has its own ping role.`,
+          `**All game updates and patch notes** are posted here automatically for these four games only:\n> • Fortnite\n> • Rust\n> • Minecraft\n> • Roblox\n\nOther games are not tracked. Check <#${channelIds.status}> for tool status. It updates itself: green by default, orange for 24 hours after a new patch or game update, then green again.\n\nNon-update news does not change the status. Patch notes and game updates flag that game for a check.\n\n**Want pings?** Pick roles in <#${channelIds.gamePings}>. Each game has its own ping role.`,
           {
             footer: 'Extended · Game Updates',
             fields: [

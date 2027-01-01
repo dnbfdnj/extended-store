@@ -371,7 +371,7 @@ export default function GuardTab({
                 <code>GUARD_URL={siteUrl}</code>
                 <code>GUARD_TOKEN=a long random string saved in Sites → Secrets and on the host</code>
                 <code>DISCORD_BOT_TOKEN=your bot token</code>
-                <code>GUARD_MEMBERS_INTENT=1 (optional, auto-role on join)</code>
+                <code>GUARD_MEMBERS_INTENT=1 (optional, join welcome + auto-role)</code>
                 <code>PORT=8080 (optional, adds GET /health for free hosts and uptime pings)</code>
                 <code>Start command: npm run guard:start</code>
               </div>

@@ -11,8 +11,8 @@
  *   DISCORD_BOT_TOKEN
  * Optional:
  *   DISCORD_GUILD_ID                 Server ID (found automatically when empty)
- *   GAME_UPDATES_MAX_AGE_HOURS       How old a post may be (default 168 hours)
- *   GAME_UPDATES_MAX_PER_CHANNEL     Posts per game feed per run (default 2)
+ *   GAME_UPDATES_MAX_AGE_HOURS       How old a post may be (default 336 hours = 14 days)
+ *   GAME_UPDATES_MAX_PER_CHANNEL     Posts per game per run (default 1)
  *   STATUS_RISK_HOURS                Hours a game stays Use at Risk (default 24)
  */
 

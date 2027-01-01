@@ -24,9 +24,9 @@
 #      runs of .github/workflows/game-updates.yml (the live guard already checks feeds
 #      every 10 minutes and draws giveaways).
 #
-# Optional: to assign the Unverified role on join, turn on Server Members Intent in
-# the Discord Developer Portal (Bot -> Privileged Gateway Intents), then add
-# GUARD_MEMBERS_INTENT=1 to the service environment.
+# Server Members Intent is on in the Discord Developer Portal
+# (Bot -> Privileged Gateway Intents). GUARD_MEMBERS_INTENT=1 makes the guard
+# post a welcome embed in #welcome and assign the Unverified/Verified role on join.
 services:
   - type: web
     name: extended-guard
@@ -42,3 +42,5 @@ services:
         sync: false
       - key: GUARD_URL
         value: https://extended-store.netlify.app
+      - key: GUARD_MEMBERS_INTENT
+        value: "1"

@@ -11,7 +11,8 @@
  *   GUARD_URL           Public site URL, for example https://your-store.example.com
  *   GUARD_TOKEN         Same secret value that is set on the site as GUARD_TOKEN
  * Optional:
- *   GUARD_MEMBERS_INTENT=1   Also assign the Unverified role when members join.
+ *   GUARD_MEMBERS_INTENT=1   Sends the join welcome embed in #welcome and assigns the
+ *                            Unverified/Verified role when members join.
  *                            Requires Server Members Intent in the Discord portal.
  *   GAME_UPDATES_DISABLED=1  Turn off the automatic game update poster.
  *   GAME_UPDATES_INTERVAL_MS How often to check game news feeds (default 600000,
@@ -258,6 +259,7 @@ function handleDispatch(event) {
         user: {
           id: d.user.id,
           username: d.user.username ?? 'member',
+          avatar: d.user.avatar ?? null,
           bot: Boolean(d.user.bot),
         },
       });

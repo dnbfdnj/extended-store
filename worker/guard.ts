@@ -1183,13 +1183,120 @@ export interface GuardGatewayEvent {
   type?: string;
   guildId?: string;
   guild?: { id?: string; name?: string; owner_id?: string };
-  user?: { id?: string; username?: string; bot?: boolean };
+  user?: { id?: string; username?: string; bot?: boolean; avatar?: string | null };
   entry?: GuardAuditEntry;
   executor?: { id?: string; username?: string };
   botUserId?: string;
   botUsername?: string;
   intents?: number;
   message?: string;
+}
+
+interface JoinWelcomeUser {
+  id: string;
+  username: string;
+  avatar?: string | null;
+}
+
+interface GuardChannel {
+  id: string;
+  name: string;
+  type: number;
+}
+
+function normalizeDiscordName(name: string): string {
+  return String(name ?? '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]/g, '');
+}
+
+function findTextChannel(channels: GuardChannel[], suffix: string): GuardChannel | undefined {
+  const target = normalizeDiscordName(suffix);
+  return channels.find(
+    (channel) => channel.type === 0 && normalizeDiscordName(channel.name).endsWith(target),
+  );
+}
+
+function cleanMemberName(name: string): string {
+  const cleaned = String(name ?? '')
+    .replace(/[\\*_~`|>]/g, '\\$&')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return truncateText(cleaned || 'member', 48);
+}
+
+// Posts a public welcome embed in #welcome when a new member joins.
+// Needs Server Members Intent on the Discord app and GUARD_MEMBERS_INTENT=1 on the guard.
+async function sendJoinWelcome(env: Env, guildId: string, user: JoinWelcomeUser): Promise<boolean> {
+  const channels =
+    (await discordApi<GuardChannel[]>(env, 'GET', `/guilds/${guildId}/channels`)) ?? [];
+  const welcome = findTextChannel(channels, 'welcome');
+  if (!welcome) {
+    console.error('Join welcome skipped: the welcome channel was not found.');
+    return false;
+  }
+  const verify = findTextChannel(channels, 'verify');
+  const status = findTextChannel(channels, 'status');
+  const updates = findTextChannel(channels, 'gameupdates');
+  const pings = findTextChannel(channels, 'gamepings');
+  const storeUrl = (env.PUBLIC_APP_URL?.trim() || 'https://extended-store.netlify.app').replace(/\/+$/, '');
+  const channelLink = (channel: GuardChannel) => `https://discord.com/channels/${guildId}/${channel.id}`;
+  const mention = (channel: GuardChannel | undefined) => (channel ? `<#${channel.id}>` : '');
+
+  const startHere = verify
+    ? `**Verify first** in ${mention(verify)} with \`/verify\` to unlock chat and game channels.`
+    : '**Verify first** with `/verify` to unlock chat and game channels.';
+  const stayUpdated = [
+    updates ? `Game updates in ${mention(updates)}` : '',
+    status ? `Tool status in ${mention(status)}` : '',
+    pings ? `Game pings in ${mention(pings)}` : '',
+  ]
+    .filter(Boolean)
+    .join('\n');
+
+  const embed = {
+    title: `👋 Welcome to extended.exe, ${cleanMemberName(user.username)}!`,
+    description: `You're in, <@${user.id}>. Here is how to get started.`,
+    color: 0xb26bff,
+    ...(user.avatar
+      ? {
+          thumbnail: {
+            url: `https://cdn.discordapp.com/avatars/${user.id}/${user.avatar}.${
+              user.avatar.startsWith('a_') ? 'gif' : 'png'
+            }?size=128`,
+          },
+        }
+      : {}),
+    fields: [
+      { name: '✅ Get verified', value: startHere, inline: false },
+      {
+        name: '🛒 Pick your tool',
+        value: 'Fortnite, Rust and Minecraft external tools plus a one-time Roblox Loader. Keys from **$1.99**.',
+        inline: false,
+      },
+      {
+        name: '📣 Stay updated',
+        value: stayUpdated || 'Game updates, tool status and pings are all in the server.',
+        inline: false,
+      },
+    ],
+    footer: { text: 'Extended · Member Welcome' },
+    timestamp: new Date().toISOString(),
+  };
+
+  const buttons = [
+    { type: 2, style: 5, label: 'Open the store', url: storeUrl },
+    ...(verify ? [{ type: 2, style: 5, label: 'Verify', url: channelLink(verify) }] : []),
+    ...(status ? [{ type: 2, style: 5, label: 'Tool status', url: channelLink(status) }] : []),
+  ];
+
+  await discordApi(env, 'POST', `/channels/${welcome.id}/messages`, {
+    content: `<@${user.id}>`,
+    embeds: [embed],
+    components: buttons.length > 0 ? [{ type: 1, components: buttons }] : [],
+    allowed_mentions: { parse: [], users: [user.id] },
+  });
+  return true;
 }
 
 export async function handleGuardGatewayEvent(
@@ -1259,8 +1366,31 @@ export async function handleGuardGatewayEvent(
       .prepare('SELECT 1 AS hit FROM verifications WHERE guild_id = ? AND discord_user_id = ?')
       .bind(guildId, userId)
       .first<{ hit: number }>();
+
+    // The welcome post is separate from role setup, so a role problem never hides it.
+    let welcomeSent = false;
+    try {
+      welcomeSent = await sendJoinWelcome(env, guildId, {
+        id: userId,
+        username,
+        avatar: typeof body.user?.avatar === 'string' ? body.user.avatar.trim() : null,
+      });
+    } catch (error) {
+      console.error('Join welcome failed:', errorMessage(error));
+      await logGuardEvent(db, {
+        guildId,
+        executorId: userId,
+        executorName: username,
+        action: 'member_join',
+        target: userId,
+        points: 0,
+        outcome: 'welcome_failed',
+        detail: errorMessage(error),
+      }).catch(() => undefined);
+    }
+
     const roleId = previous ? settings.verified_role_id : settings.unverified_role_id;
-    if (!roleId || !isDiscordId(roleId)) return { ok: true, ignored: true };
+    if (!roleId || !isDiscordId(roleId)) return { ok: true, roleAssigned: false, welcomeSent };
     try {
       await discordApi(env, 'PUT', `/guilds/${guildId}/members/${userId}/roles/${roleId}`);
       await logGuardEvent(db, {
@@ -1275,7 +1405,7 @@ export async function handleGuardGatewayEvent(
           ? 'Returning verified member received the verified role.'
           : 'New member received the unverified role.',
       });
-      return { ok: true, roleAssigned: true };
+      return { ok: true, roleAssigned: true, welcomeSent };
     } catch (error) {
       await logGuardEvent(db, {
         guildId,
@@ -1287,7 +1417,7 @@ export async function handleGuardGatewayEvent(
         outcome: 'role_assign_failed',
         detail: errorMessage(error),
       });
-      return { ok: true, roleAssigned: false };
+      return { ok: true, roleAssigned: false, welcomeSent };
     }
   }
 
