@@ -147,14 +147,26 @@ export default function DevelopersPage() {
     {
       label: 'GitHub repo',
       url: GITHUB_REPO,
-      note: 'Source code. Create the private repo and update GITHUB_TOKEN to push.',
-      tag: 'Setup pending',
+      note: 'Source code on main. Render auto-deploys the guard from this repo.',
+      tag: 'Live',
     },
     {
-      label: 'Render',
-      url: 'https://dashboard.render.com',
-      note: 'Host for the 24/7 bot and giveaway guard. Connect GitHub first.',
-      tag: 'Setup pending',
+      label: 'GitHub Actions',
+      url: `${GITHUB_REPO}/actions`,
+      note: 'Keep-awake ping every 5 minutes and the backup game update poster.',
+      tag: 'Live',
+    },
+    {
+      label: 'Render · guard',
+      url: 'https://dashboard.render.com/web/srv-dcs26o8m7kps73augifg',
+      note: 'Free web service running the bot, Server Guard, giveaways and game updates.',
+      tag: 'Live',
+    },
+    {
+      label: 'Guard health',
+      url: 'https://extended-guard.onrender.com/health',
+      note: 'Live guard status: bot online, game updates and giveaway state.',
+      tag: 'API',
     },
     {
       label: 'Netlify',
@@ -233,7 +245,7 @@ export default function DevelopersPage() {
         <div className="dev-section-head">
           <span className="section-label">QUICK LINKS</span>
           <h2>All your dev links.</h2>
-          <p>Open a card to jump to that tool. Links marked “Setup pending” still need the step in the note.</p>
+          <p>Open a card to jump to that tool. Tags show which services are live, staff-only or API endpoints.</p>
         </div>
         <div className="dev-links-grid">
           {links.map((link) => {

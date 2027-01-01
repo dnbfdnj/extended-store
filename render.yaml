@@ -8,15 +8,17 @@
 #     orange for STATUS_RISK_HOURS (default 24) after a new update, then green.
 #   - Exposes GET /health on the service port (includes game update status).
 #
-# Setup:
-#   1. Push this project to a GitHub or GitLab repository.
-#   2. In Render: New -> Blueprint, pick the repository.
-#   3. Set DISCORD_BOT_TOKEN and GUARD_TOKEN in the Render dashboard.
+# Live service: extended-guard at https://extended-guard.onrender.com.
+# It auto-deploys from the public GitHub repo dnbfdnj/extended-store (branch main).
+#
+# Setup / rebuild:
+#   1. In Render: New -> Blueprint, pick the repository (or use the live service).
+#   2. Set DISCORD_BOT_TOKEN and GUARD_TOKEN in the Render dashboard.
 #      GUARD_TOKEN must be the same value as the GUARD_TOKEN secret in Sites -> Secrets.
-#   4. Free services sleep after 15 minutes without traffic. The GitHub Actions
+#   3. Free services sleep after 15 minutes without traffic. The GitHub Actions
 #      workflow .github/workflows/keep-awake.yml calls /health every 5 minutes.
-#      Set the repository variable RENDER_URL to https://<your-service>.onrender.com.
-#      Optional: set the repository secret DISCORD_BOT_TOKEN to enable the backup
+#      The repository variable RENDER_URL is set to the live guard URL.
+#      The repository secrets DISCORD_BOT_TOKEN and GUARD_TOKEN enable the backup
 #      game update workflow in .github/workflows/game-updates.yml.
 #
 # Optional: to assign the Unverified role on join, turn on Server Members Intent in

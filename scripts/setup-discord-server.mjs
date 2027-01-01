@@ -746,12 +746,12 @@ function buildMessagePayloads(channelIds, products = {}) {
               },
               {
                 name: '🔑 Key system',
-                value: 'Admin → **Keys**: copy any key or its C++ code, reset the device, revoke or restore.\nAPI: `POST /api/auth/login`, `/api/auth/check`, `/api/auth/logout`.\nOne paid order = one key. One PC per key. Expiry starts at payment.',
+                value: 'Admin → **Keys**: copy any key or its C++ code, reset the device, revoke or restore.\nAPI: `POST /api/auth/login`, `/api/auth/check`, `/api/auth/logout`.\nOne paid order = one key. One product and one PC per key. Expiry starts at payment.',
                 inline: false,
               },
               {
                 name: '📦 Source and hosting',
-                value: `[GitHub repo](https://github.com/dnbfdnj/extended-store) (setup pending)\n[Render dashboard](https://dashboard.render.com) (setup pending)\n[Netlify site](https://app.netlify.com/sites/extended-store)\n[Backend worker](https://veyra-store-n9ftbx-preview.freebuff.site)`,
+                value: `[GitHub repo](https://github.com/dnbfdnj/extended-store)\n[GitHub Actions](https://github.com/dnbfdnj/extended-store/actions)\n[Render guard dashboard](https://dashboard.render.com/web/srv-dcs26o8m7kps73augifg)\n[Guard health](https://extended-guard.onrender.com/health)\n[Netlify site](https://app.netlify.com/sites/extended-store)\n[Backend worker](https://veyra-store-n9ftbx-preview.freebuff.site)`,
                 inline: true,
               },
               {
