@@ -1,0 +1,404 @@
+export interface AppConfig {
+  paymentsMode: 'stripe' | 'demo';
+  checkoutOpen: boolean;
+  discordConfigured: boolean;
+  discordInviteUrl: string | null;
+  storeUrl: string;
+}
+
+export interface ProductPlan {
+  id: number;
+  product_id: number;
+  slug: string;
+  label: string;
+  duration_label: string;
+  price_cents: number;
+  compare_at_price_cents?: number | null;
+  currency: string;
+  badge: string | null;
+  active?: number;
+  sort_order?: number;
+}
+
+export interface Product {
+  id: number;
+  slug: string;
+  name: string;
+  tier_label: string;
+  tagline: string;
+  description: string;
+  price_cents: number;
+  compare_at_price_cents?: number | null;
+  currency: string;
+  duration_label: string;
+  features: string[];
+  badge: string | null;
+  accent: string | null;
+  active?: number;
+  sort_order?: number;
+  download_url?: string | null;
+  fulfillment_note?: string | null;
+  plans: ProductPlan[];
+}
+
+export interface Giveaway {
+  id: number;
+  title: string;
+  prize: string;
+  description: string;
+  winnersCount: number;
+  status: 'active' | 'ended';
+  endsAt: string;
+  createdAt: string;
+  endedAt: string | null;
+  entries: number;
+  winners: Array<{ username: string }>;
+}
+
+export interface PublicOrder {
+  orderRef: string;
+  email: string;
+  productName: string;
+  tierLabel: string;
+  amountCents: number;
+  currency: string;
+  status: 'pending' | 'paid' | 'canceled' | 'failed';
+  licenseKey: string | null;
+  linkCode: string | null;
+  downloadUrl: string | null;
+  fulfillmentNote: string | null;
+  discordLinked: boolean;
+  createdAt: string;
+  paidAt: string | null;
+}
+
+export interface OrderLookupResponse {
+  status: 'pending' | 'paid' | 'canceled' | 'failed';
+  order?: PublicOrder;
+  token?: string;
+  appUrl?: string;
+}
+
+export interface TicketMessage {
+  id: number;
+  author_type: 'customer' | 'staff' | 'system';
+  author_name: string | null;
+  body: string;
+  delivered: number;
+  created_at: string;
+}
+
+export interface PublicTicket {
+  ticketRef: string;
+  subject: string;
+  status: 'open' | 'in_progress' | 'closed';
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface AdminOrder {
+  id: number;
+  order_ref: string;
+  email: string;
+  product_id: number;
+  product_name: string;
+  tier_label: string;
+  amount_cents: number;
+  currency: string;
+  status: string;
+  provider: string;
+  provider_session_id: string | null;
+  provider_payment_id: string | null;
+  license_key: string | null;
+  link_code: string | null;
+  linkCode: string;
+  discord_user_id: string | null;
+  discord_username: string | null;
+  created_at: string;
+  paid_at: string | null;
+  download_url: string | null;
+  fulfillment_note: string | null;
+}
+
+export interface AdminTicket {
+  id: number;
+  ticket_ref: string;
+  subject: string;
+  status: 'open' | 'in_progress' | 'closed';
+  priority: string;
+  source: string;
+  email: string | null;
+  discord_user_id: string | null;
+  discord_username: string | null;
+  order_ref: string | null;
+  assigned_to: string | null;
+  discord_channel_id: string | null;
+  discord_message_id: string | null;
+  created_at: string;
+  updated_at: string;
+  message_count: number;
+  last_message: string | null;
+  last_author_type: string | null;
+}
+
+export interface AdminIntegrations {
+  adminConfigured: boolean;
+  paymentsMode: 'stripe' | 'demo';
+  paymentsReady: boolean;
+  discordReady: boolean;
+  staffRole: boolean;
+  ordersChannel: boolean;
+  discordInviteUrl: string | null;
+  missing: string[];
+  recommendedMissing: string[];
+  baseUrl: string;
+  webhookUrl: string;
+  interactionsUrl: string;
+  adminUrl: string;
+  storeUrl: string;
+}
+
+export interface GuardSettingsView {
+  guildId: string;
+  guildName: string | null;
+  ownerId: string | null;
+  verifyChannelId: string;
+  verifyMessageId: string;
+  verifiedRoleId: string;
+  unverifiedRoleId: string;
+  verifyMode: 'standard' | 'purchase';
+  minAccountAgeDays: number;
+  logChannelId: string;
+  guardEnabled: boolean;
+  guardActionLimit: number;
+  guardWindowSeconds: number;
+  guardPunishment: 'strip' | 'lockdown';
+  guardWhitelist: string[];
+  guardTrustedRoles: string[];
+  lockdown: boolean;
+  lockdownAt: string | null;
+  cursorSet: boolean;
+  updatedAt: string;
+}
+
+export interface DiscordRoleView {
+  id: string;
+  name: string;
+  permissions: string;
+  position: number;
+  managed: boolean;
+  dangerous: boolean;
+  isEveryone: boolean;
+}
+
+export interface DiscordChannelView {
+  id: string;
+  name: string;
+  type: number;
+  parentId: string | null;
+}
+
+export interface DiscordOverview {
+  guildId: string;
+  guildName: string | null;
+  ownerId: string | null;
+  botUserId: string | null;
+  botName: string | null;
+  botHighestPosition: number;
+  channels: DiscordChannelView[];
+  roles: DiscordRoleView[];
+  error: string | null;
+}
+
+export interface GuardEventView {
+  id: number;
+  action: string;
+  executorId: string | null;
+  executorName: string | null;
+  target: string | null;
+  points: number;
+  outcome: string;
+  detail: string | null;
+  createdAt: string;
+}
+
+export interface GuardOverview {
+  settings: GuardSettingsView;
+  runtime: {
+    online: boolean;
+    lastHeartbeatAt: string | null;
+    botUserId: string | null;
+    botUsername: string | null;
+    intents: number | null;
+    lastError: string | null;
+  };
+  events: GuardEventView[];
+  discord: DiscordOverview | null;
+  flags: {
+    botToken: boolean;
+    guardToken: boolean;
+    guildId: boolean;
+    liveGuardOnline: boolean;
+  };
+}
+
+interface VerifyPeekBase {
+  username: string;
+  mode: 'standard' | 'purchase';
+  minAgeDays: number;
+  accountAgeDays: number;
+  ageOk: boolean;
+  requiresPurchase: boolean;
+  purchaseOk: boolean;
+  paidOrderRef: string | null;
+  ready: boolean;
+  expiresAt: string;
+  guildName: string | null;
+}
+
+export type VerifyChallengeResponse =
+  | ({ ok: true } & VerifyPeekBase)
+  | { ok: false; reason: 'invalid' | 'expired' | 'used' | 'not_configured'; message: string };
+
+export interface VerifyCompleteResponse {
+  ok: true;
+  username: string;
+  guildName: string | null;
+  mode: 'standard' | 'purchase';
+  orderRef: string | null;
+  warning: string | null;
+}
+
+export interface AdminData {
+  stats: {
+    revenueCents: number;
+    paidOrders: number;
+    openTickets: number;
+    customers: number;
+  };
+  integrations: AdminIntegrations;
+  orders: AdminOrder[];
+  tickets: AdminTicket[];
+  products: Product[];
+  guard: GuardOverview;
+}
+
+export interface TicketDetail {
+  ticket: Omit<AdminTicket, 'message_count' | 'last_message' | 'last_author_type'>;
+  messages: TicketMessage[];
+  orders: AdminOrder[];
+  ticketUrl: string;
+}
+
+export class ApiError extends Error {
+  status: number;
+
+  constructor(message: string, status: number) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+  }
+}
+
+export async function api<T>(path: string, init: RequestInit = {}): Promise<T> {
+  const headers = new Headers(init.headers);
+  if (init.body && !headers.has('Content-Type')) headers.set('Content-Type', 'application/json');
+  const response = await fetch(path, {
+    credentials: 'same-origin',
+    ...init,
+    headers,
+  });
+  let data: unknown = null;
+  try {
+    data = await response.json();
+  } catch {
+    data = null;
+  }
+  if (!response.ok) {
+    const message =
+      data && typeof data === 'object' && 'error' in data && typeof data.error === 'string'
+        ? data.error
+        : 'Request failed. Please try again.';
+    throw new ApiError(message, response.status);
+  }
+  return data as T;
+}
+
+export function postJson<T>(path: string, body: unknown): Promise<T> {
+  return api<T>(path, { method: 'POST', body: JSON.stringify(body) });
+}
+
+export function formatMoney(cents: number, currency = 'USD'): string {
+  return new Intl.NumberFormat('en-US', {
+    style: 'currency',
+    currency: currency || 'USD',
+  }).format(cents / 100);
+}
+
+export function priceIsPending(cents: number): boolean {
+  return !Number.isFinite(cents) || cents <= 0;
+}
+
+export function formatPrice(cents: number, currency = 'USD'): string {
+  return priceIsPending(cents) ? 'Pricing soon' : formatMoney(cents, currency);
+}
+
+export function salePercent(item: {
+  price_cents: number;
+  compare_at_price_cents?: number | null;
+}): number {
+  const was = Number(item.compare_at_price_cents ?? 0);
+  if (!Number.isFinite(was) || was <= item.price_cents || item.price_cents <= 0) return 0;
+  return Math.round((1 - item.price_cents / was) * 100);
+}
+
+export function formatDate(value: string | null | undefined, withTime = true): string {
+  if (!value) return '—';
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return value;
+  return date.toLocaleString('en-US', {
+    month: 'short',
+    day: 'numeric',
+    year: 'numeric',
+    ...(withTime ? { hour: 'numeric', minute: '2-digit' } : {}),
+  });
+}
+
+export function priceSuffix(item: { duration_label: string }): string {
+  const label = item.duration_label.toLowerCase();
+  return label === 'lifetime' || label === 'one-time' ? 'one time' : `/ ${label}`;
+}
+
+export function statusLabel(status: string): string {
+  const labels: Record<string, string> = {
+    paid: 'Paid',
+    pending: 'Pending',
+    canceled: 'Canceled',
+    failed: 'Failed',
+    open: 'Open',
+    in_progress: 'In progress',
+    closed: 'Closed',
+  };
+  return labels[status] ?? status;
+}
+
+export async function copyText(value: string): Promise<void> {
+  if (navigator.clipboard?.writeText) {
+    try {
+      await navigator.clipboard.writeText(value);
+      return;
+    } catch {
+      // Fall through to the legacy path.
+    }
+  }
+  const textarea = document.createElement('textarea');
+  textarea.value = value;
+  textarea.setAttribute('readonly', '');
+  textarea.style.position = 'fixed';
+  textarea.style.opacity = '0';
+  document.body.appendChild(textarea);
+  textarea.select();
+  const ok = document.execCommand('copy');
+  document.body.removeChild(textarea);
+  if (!ok) throw new Error('Copy failed');
+}

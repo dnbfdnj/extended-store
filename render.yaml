@@ -1,0 +1,39 @@
+# Render Blueprint for the Extended live guard listener.
+#
+# What it does:
+#   - Runs guard/gateway.mjs as a free Web Service so the Discord bot shows online
+#     and the Server Guard reacts to nukes in seconds.
+#   - Checks game news feeds every 10 minutes and posts updates to the single
+#     #game-updates channel. The status board updates itself: green by default,
+#     orange for STATUS_RISK_HOURS (default 24) after a new update, then green.
+#   - Exposes GET /health on the service port (includes game update status).
+#
+# Setup:
+#   1. Push this project to a GitHub or GitLab repository.
+#   2. In Render: New -> Blueprint, pick the repository.
+#   3. Set DISCORD_BOT_TOKEN and GUARD_TOKEN in the Render dashboard.
+#      GUARD_TOKEN must be the same value as the GUARD_TOKEN secret in Sites -> Secrets.
+#   4. Free services sleep after 15 minutes without traffic. The GitHub Actions
+#      workflow .github/workflows/keep-awake.yml calls /health every 5 minutes.
+#      Set the repository variable RENDER_URL to https://<your-service>.onrender.com.
+#      Optional: set the repository secret DISCORD_BOT_TOKEN to enable the backup
+#      game update workflow in .github/workflows/game-updates.yml.
+#
+# Optional: to assign the Unverified role on join, turn on Server Members Intent in
+# the Discord Developer Portal (Bot -> Privileged Gateway Intents), then add
+# GUARD_MEMBERS_INTENT=1 to the service environment.
+services:
+  - type: web
+    name: extended-guard
+    runtime: node
+    plan: free
+    buildCommand: npm ci --omit=dev
+    startCommand: node guard/gateway.mjs
+    healthCheckPath: /health
+    envVars:
+      - key: DISCORD_BOT_TOKEN
+        sync: false
+      - key: GUARD_TOKEN
+        sync: false
+      - key: GUARD_URL
+        value: https://extended-store.netlify.app

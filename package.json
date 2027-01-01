@@ -1,0 +1,41 @@
+{
+  "name": "extended-store",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite --host 0.0.0.0 --port 5173",
+    "build": "vite build",
+    "typecheck": "tsc --noEmit",
+    "start": "wrangler dev --port 3000 --ip 0.0.0.0",
+    "bundle:worker": "wrangler deploy --dry-run --outdir dist/server",
+    "discord:register": "node --env-file-if-exists=.dev.vars scripts/register-discord.mjs",
+    "setup:server": "node --env-file-if-exists=.dev.vars scripts/setup-discord-server.mjs",
+    "guard": "node --env-file-if-exists=.dev.vars guard/gateway.mjs",
+    "guard:start": "node guard/gateway.mjs",
+    "updates:post": "node --env-file-if-exists=.dev.vars scripts/post-game-updates.mjs",
+    "updates:dry": "node --env-file-if-exists=.dev.vars scripts/post-game-updates.mjs --dry-run",
+    "products:sync": "node --env-file-if-exists=.dev.vars scripts/sync-product-panels.mjs"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "dependencies": {
+    "discord-interactions": "^4.4.0",
+    "hono": "^5.0.6",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "react-router-dom": "^7.18.8",
+    "ws": "^8.23.4"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^5.20261227.1",
+    "@types/node": "^26.6.12",
+    "@types/react": "^19.3.4",
+    "@types/react-dom": "^19.3.0",
+    "@vitejs/plugin-react": "^6.4.0",
+    "typescript": "^7.1.2",
+    "vite": "^8.4.6",
+    "wrangler": "^4.177.0"
+  }
+}
