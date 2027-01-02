@@ -6,7 +6,10 @@
 #   - Checks game news feeds every 10 minutes and posts updates to the single
 #     #game-updates channel. The status board updates itself: green by default,
 #     orange for STATUS_RISK_HOURS (default 24) after a new update, then green.
-#   - Exposes GET /health on the service port (includes game update status).
+#   - Runs hourly store maintenance through the site: renewal reminders, expiry
+#     role cleanup, win-back coupons and raid restore. No new env vars needed.
+#   - Exposes GET /health on the service port (includes game update, giveaway and
+#     maintenance status).
 #
 # Live service: extended-guard at https://extended-guard.onrender.com.
 # Source: public GitHub repo dnbfdnj/extended-store (branch main).
