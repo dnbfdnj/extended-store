@@ -17,6 +17,14 @@ export function truncateText(value, max) {
   return `${text.slice(0, max - 1)}…`;
 }
 
+function deliveryNote(note) {
+  const text = String(note ?? '').trim();
+  if (!text || /join the discord server, link this order/i.test(text)) {
+    return 'Buy on the store, then press **Connect Discord** on your order page. The bot adds the Customer role and DMs your key and download link. Follow #guides for setup.';
+  }
+  return text;
+}
+
 function money(cents, currency = 'USD') {
   return new Intl.NumberFormat('en-US', { style: 'currency', currency: currency || 'USD' }).format(cents / 100);
 }
@@ -114,11 +122,7 @@ export function buildProductPanelPayload({ key, product, storeUrl }) {
           },
           {
             name: '📦 Delivery',
-            value: truncateText(
-              product.fulfillment_note ||
-                'Join the Discord server, link this order, then open a ticket to get the build and setup help.',
-              1024,
-            ),
+            value: truncateText(deliveryNote(product.fulfillment_note), 1024),
             inline: false,
           },
         ],

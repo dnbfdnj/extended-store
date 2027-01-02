@@ -17,8 +17,11 @@ import {
   priceIsPending,
   priceSuffix,
   salePercent,
+  type GameStatus,
   type Giveaway,
   type Product,
+  type ReviewsResponse,
+  type StatusResponse,
 } from '../lib';
 import { getSeasonalTheme, type SeasonalTheme } from '../seasonal';
 
@@ -38,15 +41,15 @@ const BASE_FAQS = [
   },
   {
     q: 'What happens after I pay?',
-    a: 'You land on a private order page with your license key and a one-time link code. Save that page — anyone with the link can see your key.',
+    a: 'You land on a private order page with your license key. Press “Connect Discord” once to link your account: the bot adds your Customer role and sends your key and download links by DM. Save that page — anyone with the link can see your key.',
   },
   {
     q: 'How does Discord support know what I bought?',
-    a: 'Run /link with the link code from your order page. When you open a ticket with /support, the bot attaches your Discord name, linked orders, key length, and payment status automatically.',
+    a: 'Connect Discord from your order page, or run /link with the link code. When you open a ticket, the bot attaches your Discord name, linked orders, key length, and payment status automatically.',
   },
   {
     q: 'Where do I get the loader?',
-    a: 'If a download link is set, it appears on your order page. Otherwise, link your order in Discord and open a ticket so the team can hand over the build.',
+    a: 'Your order page has a Download button when a build is ready. The bot also DMs your download link and the setup guide. Check the Guides page for step-by-step setup.',
   },
   {
     q: 'How do giveaways work?',
@@ -66,16 +69,38 @@ function faqsFor(checkoutOpen: boolean) {
   ];
 }
 
+const PRODUCT_GAME: Record<string, string> = {
+  'fortnite-external': 'fortnite',
+  'rust-external': 'rust',
+  'minecraft-external': 'minecraft',
+  'roblox-loader': 'roblox',
+};
+
+function Stars({ rating }: { rating: number }) {
+  const rounded = Math.max(0, Math.min(5, Math.round(rating)));
+  return (
+    <span className="stars" aria-label={`${rating} out of 5 stars`}>
+      {[1, 2, 3, 4, 5].map((value) => (
+        <span key={value} className={value <= rounded ? 'star on' : 'star'} aria-hidden="true">
+          ★
+        </span>
+      ))}
+    </span>
+  );
+}
+
 function ProductCard({
   product,
   featured,
   checkoutOpen,
   theme,
+  status,
 }: {
   product: Product;
   featured: boolean;
   checkoutOpen: boolean;
   theme: SeasonalTheme;
+  status?: GameStatus;
 }) {
   const plans = product.plans ?? [];
   const [planSlug, setPlanSlug] = useState(plans[0]?.slug ?? '');
@@ -100,6 +125,11 @@ function ProductCard({
           {product.badge ? <span className="product-badge">{product.badge}</span> : null}
         </span>
       </div>
+      {status ? (
+        <span className={`tool-status-pill tool-status-${status.status}`}>
+          {status.emoji} {status.statusLabel}
+        </span>
+      ) : null}
       <h3 className="product-name">{product.name}</h3>
       <p className="product-tagline">{product.tagline}</p>
 
@@ -171,7 +201,7 @@ function ProductCard({
         {pending
           ? 'Plans and checkout open soon. Watch Discord for the launch.'
           : checkoutOpen
-            ? 'License key delivered on the order page. Link Discord after checkout.'
+            ? 'License key delivered on the order page. Connect Discord after checkout to get your Customer role and DM.'
             : `${singlePlan ? 'One-time key' : `${plan.label} key`} · Sale price is live. Order in Discord until card checkout opens.`}
       </p>
     </article>
@@ -187,9 +217,32 @@ export default function Home() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(false);
   const [giveaways, setGiveaways] = useState<Giveaway[]>([]);
+  const [statusData, setStatusData] = useState<StatusResponse | null>(null);
+  const [reviewsData, setReviewsData] = useState<ReviewsResponse | null>(null);
+
+  useEffect(() => {
+    const ref = (searchParams.get('ref') ?? '').trim().toUpperCase();
+    if (ref) {
+      try {
+        window.localStorage.setItem('extended_ref', ref);
+      } catch {
+        // Ignore private mode storage errors.
+      }
+    }
+  }, [searchParams]);
 
   useEffect(() => {
     let active = true;
+    api<StatusResponse>('/api/status')
+      .then((data) => {
+        if (active && Array.isArray(data.statuses)) setStatusData(data);
+      })
+      .catch(() => undefined);
+    api<ReviewsResponse>('/api/reviews?limit=6')
+      .then((data) => {
+        if (active && Array.isArray(data.reviews)) setReviewsData(data);
+      })
+      .catch(() => undefined);
     api<{ products: Product[] }>('/api/products')
       .then((data) => {
         if (!active) return;
@@ -211,6 +264,9 @@ export default function Home() {
     };
   }, []);
 
+  const statusByGame = new Map<string, GameStatus>(
+    (statusData?.statuses ?? []).map((item) => [item.game, item]),
+  );
   const activeGiveaway = giveaways.find((item) => item.status === 'active') ?? null;
   const pastGiveaways = giveaways
     .filter((item) => item.status === 'ended' && item.winners.length > 0)
@@ -249,6 +305,9 @@ export default function Home() {
               <a href="#giveaways" className="btn btn-ghost btn-large">
                 See giveaways
               </a>
+              <Link to="/guides" className="btn btn-ghost btn-large">
+                Setup guide
+              </Link>
             </div>
             <div className="hero-meta">
               <div className="meta-item">
@@ -327,6 +386,41 @@ export default function Home() {
         </div>
       </section>
 
+      {statusData && statusData.statuses.length > 0 ? (
+        <section className="status-section" aria-label="Live tool status">
+          <div className="container">
+            <div className="live-status-bar">
+              <div className="live-status-head">
+                <span className="live-status-title">
+                  <span className="live-dot" aria-hidden="true" /> Live tool status
+                </span>
+                <span className="muted small">Synced from the Discord #status board</span>
+              </div>
+              <div className="live-status-grid">
+                {statusData.statuses.map((item) => {
+                  const online = statusData.online?.[item.game] ?? 0;
+                  return (
+                    <div className={`live-status-card tool-status-${item.status}`} key={item.game}>
+                      <div className="live-status-top">
+                        <strong>{item.label}</strong>
+                        <span>{item.emoji} {item.statusLabel}</span>
+                      </div>
+                      {online > 0 ? (
+                        <span className="live-status-online">
+                          {online} loader{online === 1 ? '' : 's'} online now
+                        </span>
+                      ) : (
+                        <span className="live-status-online muted">Auto-checked</span>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          </div>
+        </section>
+      ) : null}
+
       <section className="section" id="licenses">
         <div className="container">
           <div className="section-head">
@@ -366,6 +460,7 @@ export default function Home() {
                   featured={product.badge === 'MOST POPULAR'}
                   checkoutOpen={config.checkoutOpen}
                   theme={theme}
+                  status={statusByGame.get(PRODUCT_GAME[product.slug] ?? '')}
                 />
               ))}
             </div>
@@ -504,10 +599,14 @@ export default function Home() {
               <li className="step">
                 <span className="step-num">03</span>
                 <div>
-                  <h3>Link Discord.</h3>
+                  <h3>Connect Discord.</h3>
                   <p>
-                    Run <code>/link</code> with the code from your order page. Support now knows your
-                    key length and license status when you open a ticket.
+                    Press “Connect Discord” on your order page to get your Customer role and a DM with your key.
+                    You can also run <code>/link</code> with the code from your order page. Or read the{' '}
+                    <Link to="/guides" className="text-link">
+                      setup guide
+                    </Link>
+                    .
                   </p>
                 </div>
               </li>
@@ -592,6 +691,40 @@ export default function Home() {
           </div>
         </div>
       </section>
+
+      {reviewsData && reviewsData.summary.count > 0 ? (
+        <section className="section section-tight" id="reviews">
+          <div className="container">
+            <div className="section-head">
+              <div>
+                <span className="section-label">VERIFIED REVIEWS</span>
+                <h2 className="section-title">Real buyers. Real words.</h2>
+              </div>
+              <p className="section-lead">
+                <strong>{reviewsData.summary.average.toFixed(1)} / 5</strong> from {reviewsData.summary.count}{' '}
+                verified purchase{reviewsData.summary.count === 1 ? '' : 's'}. Only paid buyers can leave a review.
+              </p>
+            </div>
+            <div className="reviews-grid">
+              {reviewsData.reviews.map((review) => (
+                <article className="panel review-card" key={review.id}>
+                  <div className="review-top">
+                    <Stars rating={review.rating} />
+                    <span className="mono review-date">{formatDate(review.created_at, false)}</span>
+                  </div>
+                  <p className="review-body">“{review.body}”</p>
+                  <div className="review-author">
+                    <strong>{review.author_name}</strong>
+                    <span>
+                      Verified buyer · {review.product_name}
+                    </span>
+                  </div>
+                </article>
+              ))}
+            </div>
+          </div>
+        </section>
+      ) : null}
 
       <section className="section section-tight" id="faq">
         <div className="container faq-layout">

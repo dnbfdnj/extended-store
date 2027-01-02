@@ -80,6 +80,9 @@ const P = {
   SPEAK: 1n << 21n,
   MUTE: 1n << 22n,
   MOVE: 1n << 24n,
+  MANAGE_THREADS: 1n << 34n,
+  CREATE_PRIVATE_THREADS: 1n << 36n,
+  SEND_THREADS: 1n << 38n,
   TIMEOUT: 1n << 40n,
 };
 
@@ -135,6 +138,14 @@ const roleDefs = [
     permissions: '0',
   },
   {
+    key: 'customer',
+    name: 'Customer',
+    color: 0xff7ab8,
+    hoist: false,
+    mentionable: false,
+    permissions: '0',
+  },
+  {
     key: 'unverified',
     name: 'Unverified',
     color: GREY,
@@ -181,6 +192,7 @@ const roleOrder = [
   'moderator',
   'support',
   'verified',
+  'customer',
   'unverified',
   'fortniteUpdates',
   'rustUpdates',
@@ -188,7 +200,7 @@ const roleOrder = [
   'robloxUpdates',
 ];
 
-// Compact layout: 6 categories, 15 text channels, 1 voice channel.
+// Compact layout: 6 categories, 17 text channels, 1 voice channel.
 const categoryDefs = [
   { key: 'info', name: '📢・INFORMATION', legacyName: '📢 INFORMATION', access: 'info' },
   { key: 'store', name: '🛒・STORE', access: 'members' },
@@ -203,13 +215,15 @@ const textDefs = [
   { key: 'welcome', name: '👋・welcome', legacyName: 'welcome', type: TEXT, parent: 'info', topic: 'Start here: rules, verification, store, status and support.' },
   { key: 'announcements', name: '📣・announcements', legacyName: 'announcements', type: TEXT, parent: 'info', topic: 'Extended news, openings and announcements.' },
   { key: 'verify', name: '✅・verify', legacyName: 'verify', type: TEXT, parent: 'info', topic: 'Verify to unlock member channels and game areas.' },
+  { key: 'support', name: '🆘・support', type: TEXT, parent: 'info', readOnly: true, topic: 'FAQ and private support tickets.' },
+  { key: 'guides', name: '📚・guides', type: TEXT, parent: 'info', readOnly: true, topic: 'Setup guides and loader help.' },
 
   // 🛒 STORE (one channel per product; each panel is replaced when prices or features change)
   { key: 'fortnite', name: '🎮・fortnite', type: TEXT, parent: 'store', readOnly: true, topic: 'Fortnite External — 1 day, 3 days, 1 week, 2 weeks, monthly and lifetime keys.' },
   { key: 'rust', name: '🦀・rust', type: TEXT, parent: 'store', readOnly: true, topic: 'Rust External — 1 day, 3 days, 1 week, 2 weeks, monthly and lifetime keys.' },
   { key: 'minecraft', name: '⛏️・minecraft', type: TEXT, parent: 'store', readOnly: true, topic: 'Minecraft External — 1 day, 3 days, 1 week, 2 weeks, monthly and lifetime keys.' },
   { key: 'roblox', name: '🧱・roblox', type: TEXT, parent: 'store', readOnly: true, topic: 'Roblox Loader — one-time purchase. No monthly fee.' },
-  { key: 'customers', name: '💎・customers', type: TEXT, parent: 'store', readOnly: true, topic: 'News and drops for Extended customers.' },
+  { key: 'customers', name: '💎・customers', type: TEXT, parent: 'store', access: 'customers', readOnly: true, topic: 'News and drops for Extended customers.' },
 
   // 💬 COMMUNITY
   { key: 'chat', name: '💬・chat', type: TEXT, parent: 'community', topic: 'General chat for verified members.' },
@@ -370,17 +384,39 @@ async function ensureRoles() {
 
 function makeOverwrites({ access, readOnly = false, roleIds }) {
   const staffRoles = [roleIds.admin, roleIds.moderator, roleIds.support];
-  const staffAllow = [P.VIEW, P.SEND, P.EMBED, P.ATTACH, P.READ, P.REACT, P.MANAGE_MESSAGES];
+  const staffAllow = [
+    P.VIEW,
+    P.SEND,
+    P.EMBED,
+    P.ATTACH,
+    P.READ,
+    P.REACT,
+    P.MANAGE_MESSAGES,
+    P.MANAGE_THREADS,
+    P.CREATE_PRIVATE_THREADS,
+    P.SEND_THREADS,
+  ];
   const voiceStaffAllow = [P.VIEW, P.CONNECT, P.SPEAK, P.MUTE, P.MOVE];
   const result = [];
 
   if (access === 'info') {
-    result.push(overwrite(guildId, ROLE_TYPE, [P.VIEW, P.READ, P.REACT], [P.SEND, P.EMBED, P.ATTACH]));
+    result.push(overwrite(guildId, ROLE_TYPE, [P.VIEW, P.READ, P.REACT, P.SEND_THREADS], [P.SEND, P.EMBED, P.ATTACH]));
   } else if (access === 'members') {
     result.push(overwrite(guildId, ROLE_TYPE, [], [P.VIEW, P.SEND]));
     result.push(
       overwrite(
         roleIds.verified,
+        ROLE_TYPE,
+        readOnly ? [P.VIEW, P.READ, P.REACT] : [P.VIEW, P.SEND, P.EMBED, P.ATTACH, P.READ, P.REACT],
+        readOnly ? [P.SEND, P.EMBED, P.ATTACH] : [],
+      ),
+    );
+  } else if (access === 'customers') {
+    result.push(overwrite(guildId, ROLE_TYPE, [], [P.VIEW, P.SEND]));
+    result.push(overwrite(roleIds.verified, ROLE_TYPE, [], [P.VIEW, P.SEND]));
+    result.push(
+      overwrite(
+        roleIds.customer,
         ROLE_TYPE,
         readOnly ? [P.VIEW, P.READ, P.REACT] : [P.VIEW, P.SEND, P.EMBED, P.ATTACH, P.READ, P.REACT],
         readOnly ? [P.SEND, P.EMBED, P.ATTACH] : [],
@@ -449,11 +485,12 @@ async function ensureLayout(roleIds) {
       type: def.type,
       parent_id: parentId,
       permission_overwrites: makeOverwrites({
-        access: category.access,
+        access: def.access ?? category.access,
         readOnly: Boolean(def.readOnly),
         roleIds,
       }),
       ...(def.type === TEXT ? { topic: def.topic } : {}),
+      ...(def.key === 'chat' ? { rate_limit_per_user: 5 } : {}),
     };
     if (existing) {
       const updated = await discord('PATCH', `/channels/${existing.id}`, body);
@@ -630,7 +667,7 @@ function buildMessagePayloads(channelIds, products = {}) {
       embeds: [
         embed(
           '👋 Welcome to Extended',
-          `**You're in.** Extended is our private community for tools, game updates and support.\n\n**Start here**\n> **1.** Verify in <#${channelIds.verify}> to unlock the server.\n> **2.** Check tool status in <#${channelIds.status}> — it updates itself.\n> **3.** Pick game pings in <#${channelIds.gamePings}>.\n> **4.** See products in <#${channelIds.fortnite}>, <#${channelIds.rust}>, <#${channelIds.minecraft}> and <#${channelIds.roblox}>.\n> **5.** Need help? Run \`/support\`.`,
+          `**You're in.** Extended is our private community for tools, game updates and support.\n\n**Start here**\n> **1.** Verify in <#${channelIds.verify}> to unlock the server.\n> **2.** Check tool status in <#${channelIds.status}> — it updates itself.\n> **3.** Pick game pings in <#${channelIds.gamePings}>.\n> **4.** See products in <#${channelIds.fortnite}>, <#${channelIds.rust}>, <#${channelIds.minecraft}> and <#${channelIds.roblox}>.\n> **5.** Need help? Open a ticket in <#${channelIds.support}>. Setup help is in <#${channelIds.guides}>.`,
           {
             fields: [
               {
@@ -679,10 +716,62 @@ function buildMessagePayloads(channelIds, products = {}) {
       embeds: [
         embed(
           '💎 Customers',
-          `News and drops for Extended customers.\nCheap keys from $1.99, and Roblox is one-time.\nChat with other buyers in <#${channelIds.chat}>.\nGiveaways, openings and updates are announced in <#${channelIds.announcements}>.`,
+          `News and drops for Extended customers.\nYour **Customer** role is added automatically after purchase. Connect Discord on your order page to get it, plus your license key and download link by DM.\nSetup help is in <#${channelIds.guides}>.\nChat with other buyers in <#${channelIds.chat}>.\nGiveaways, openings and updates are announced in <#${channelIds.announcements}>.`,
           { footer: 'Extended · Customers' },
         ),
       ],
+      allowed_mentions: { parse: [] },
+    },
+    support: {
+      embeds: [
+        embed(
+          '🆘 Support',
+          `Need help fast? Pick a topic button for an instant answer.\n\nPress **Open a ticket** to talk to staff in a private thread. The bot attaches your linked purchases, license status and order reference automatically.\n\nYou can also run \`/support\`, \`/license\`, \`/prices\` or \`/faq\`.`,
+          { footer: 'Extended · Support' },
+        ),
+      ],
+      components: [
+        ...buttonRows(
+          [
+            { label: 'Payment', custom_id: 'faq:payment', style: 2 },
+            { label: 'Delivery', custom_id: 'faq:delivery', style: 2 },
+            { label: 'Loader', custom_id: 'faq:loader', style: 2 },
+            { label: 'Verify', custom_id: 'faq:verify', style: 2 },
+            { label: 'Status', custom_id: 'faq:status', style: 2 },
+          ],
+          5,
+        ),
+        ...buttonRows(
+          [
+            { label: 'Refund', custom_id: 'faq:refund', style: 2 },
+            { label: 'Open a ticket', custom_id: 'support:open', style: 3 },
+          ],
+          5,
+        ),
+      ],
+      allowed_mentions: { parse: [] },
+    },
+    guides: {
+      embeds: [
+        embed(
+          '📚 Setup guides',
+          `New here? Follow the setup guide in three steps.\n\n> **1.** Buy a key on the store. Your order page shows the key, download button and Discord link.\n> **2.** Press **Connect Discord** on your order page. The bot adds your Customer role and DMs your key and download link.\n> **3.** Open the loader, paste your key and follow the steps for your game.\n\nReset the PC lock or resend your key with \`/license\`. Still stuck? Open a ticket in <#${channelIds.support}>.`,
+          {
+            footer: 'Extended · Guides',
+            fields: [
+              {
+                name: '📦 Downloads',
+                value: 'Your download link is on your order page and in your purchase DM. Use the latest version after every game patch.',
+                inline: false,
+              },
+            ],
+          },
+        ),
+      ],
+      components: linkRow([
+        { label: 'Open setup guide', url: `${storeUrl}/guides` },
+        { label: 'Support', url: `${storeUrl}/support` },
+      ]),
       allowed_mentions: { parse: [] },
     },
     chat: {
@@ -877,6 +966,88 @@ async function fetchStoreProducts() {
   }
 }
 
+async function ensureAutoMod(staffChannelId, roleIds) {
+  const warnings = [];
+  const exemptRoles = [roleIds.admin, roleIds.moderator, roleIds.support].filter(Boolean);
+  const actions = [
+    { type: 1 },
+    { type: 2, metadata: { channel_id: staffChannelId } },
+  ];
+  const defs = [
+    {
+      name: 'Extended • Scam & invite filter',
+      trigger_type: 1,
+      trigger_metadata: {
+        keyword_filter: [
+          'free nitro',
+          'nitro giveaway',
+          'steam gift',
+          'steamgift',
+          'airdrop',
+          'crypto giveaway',
+          'casino',
+          'nudes',
+          'kys',
+        ],
+        allow_list: [],
+      },
+    },
+    {
+      name: 'Extended • Slurs & sexual content',
+      trigger_type: 4,
+      trigger_metadata: { presets: [1, 2, 3] },
+    },
+    {
+      name: 'Extended • Mention spam',
+      trigger_type: 5,
+      trigger_metadata: { mention_total_limit: 5, mention_raid_protection: true },
+    },
+    {
+      name: 'Extended • Spam',
+      trigger_type: 3,
+      trigger_metadata: {},
+    },
+  ];
+  let created = 0;
+  let updated = 0;
+  try {
+    const fetched = await discord('GET', `/guilds/${guildId}/auto-moderation/rules`);
+    const existing = Array.isArray(fetched) ? fetched : [];
+    // Discord does not let a rule change its trigger type, and some types allow
+    // only one rule. Remove every mismatched rule before creating replacements.
+    const removed = new Set();
+    for (const def of defs) {
+      const found = existing.find((rule) => rule.name === def.name);
+      if (found && (found.trigger_type !== def.trigger_type || found.event_type !== 1)) {
+        await discord('DELETE', `/guilds/${guildId}/auto-moderation/rules/${found.id}`);
+        removed.add(found.id);
+      }
+    }
+    for (const def of defs) {
+      const body = {
+        name: def.name,
+        event_type: 1,
+        trigger_type: def.trigger_type,
+        trigger_metadata: def.trigger_metadata,
+        actions,
+        enabled: true,
+        exempt_roles: exemptRoles,
+      };
+      const found = existing.find((rule) => rule.name === def.name && !removed.has(rule.id));
+      if (found) {
+        await discord('PATCH', `/guilds/${guildId}/auto-moderation/rules/${found.id}`, body);
+        updated += 1;
+      } else {
+        await discord('POST', `/guilds/${guildId}/auto-moderation/rules`, body);
+        created += 1;
+      }
+    }
+  } catch (error) {
+    warnings.push(`AutoMod setup skipped: ${error.message}`);
+  }
+  return { warnings, created, updated };
+}
+
 async function main() {
   botUser = await discord('GET', '/users/@me');
   const guild = await discord('GET', `/guilds/${guildId}`);
@@ -886,6 +1057,7 @@ async function main() {
   console.log(`Store products loaded: ${Object.keys(products).length}`);
   const { roleIds, warnings: roleWarnings } = await ensureRoles();
   const { channelIds, warnings: layoutWarnings } = await ensureLayout(roleIds);
+  const autoMod = await ensureAutoMod(channelIds.staff, roleIds);
   const payloads = buildMessagePayloads(channelIds, products);
 
   let posted = 0;
@@ -906,7 +1078,7 @@ async function main() {
 
   const channelCleanup = await removeOldChannels(channelIds);
   const roleCleanup = await removeOldRoles(roleIds);
-  const warnings = [...roleWarnings, ...layoutWarnings];
+  const warnings = [...roleWarnings, ...layoutWarnings, ...autoMod.warnings];
   if (channelCleanup.failed.length) {
     warnings.push(`Could not remove some old channels: ${channelCleanup.failed.join(', ')}`);
   }
@@ -922,6 +1094,7 @@ async function main() {
   console.log(`Text channels ready: ${textDefs.length}`);
   console.log(`Voice channels ready: ${voiceDefs.length}`);
   console.log(`Embeds posted or updated: ${posted}`);
+  console.log(`AutoMod rules ready: ${autoMod.created} created, ${autoMod.updated} updated`);
   console.log(`Old channels removed: ${channelCleanup.deleted}`);
   console.log(`Old roles removed: ${roleCleanup.deleted}`);
   if (roleCleanup.skipped.length) {
@@ -932,6 +1105,9 @@ async function main() {
   console.log(`DISCORD_SUPPORT_CHANNEL_ID=${channelIds.staff}`);
   console.log(`DISCORD_ORDERS_CHANNEL_ID=${channelIds.staff}`);
   console.log(`DISCORD_STAFF_ROLE_ID=${roleIds.support}`);
+  console.log(`DISCORD_CUSTOMER_ROLE_ID=${roleIds.customer}`);
+  console.log(`Support channel ID=${channelIds.support}`);
+  console.log(`Guides channel ID=${channelIds.guides}`);
   console.log('');
   console.log('Then in Admin → Server Guard, choose:');
   console.log(`- Verification channel: #verify (${channelIds.verify})`);

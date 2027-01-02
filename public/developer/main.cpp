@@ -8,8 +8,11 @@
 // Keys are checked by your own store:
 //   POST https://extended-store.netlify.app/api/auth/login
 //   POST https://extended-store.netlify.app/api/auth/check
+//   POST https://extended-store.netlify.app/api/loader/heartbeat
+//   GET  https://extended-store.netlify.app/api/loader/version?product=<slug>
 // A key only works for the product it was bought for. Product slugs:
 //   fortnite-external, rust-external, minecraft-external, roblox-loader
+// An All-Access Pass key works for any of the four slugs.
 // A key locks to the first PC that logs in. Staff can reset the device in
 // Admin -> Keys. Change the API URL or product slug below if needed.
 
@@ -19,9 +22,14 @@
 #include <iostream>
 #include <string>
 
+// Bump this string when you ship a new loader build. The store shows it in
+// /api/loader/version so old builds can tell users an update is ready.
+constexpr char kLoaderVersion[] = "1.0.0";
+
 // CHANGE THIS FUNCTION: put your cheat / loader code here.
 // It runs only after the license key is checked and valid.
-static void open_cheat(const extended::Auth& auth) {
+// Return true when the cheat started, or false if injection failed.
+static bool open_cheat(const extended::Auth& auth) {
     std::cout << "\n[+] License valid. Opening cheat...\n";
     std::cout << "    Product : " << auth.product() << "\n";
     std::cout << "    Plan    : " << auth.plan() << "\n";
@@ -36,6 +44,7 @@ static void open_cheat(const extended::Auth& auth) {
     //   LoadLibraryA("C:\\Extended\\cheat.dll");  // then call your exported menu function
     //   OpenYourMenu(auth.licenseKey());
     // If your menu blocks here, that is fine: the guard thread keeps checking.
+    return true;
 }
 
 // Runs in the background. A failed check closes the loader.
@@ -48,6 +57,7 @@ static DWORD WINAPI license_guard_thread(LPVOID param) {
             // TODO: stop your cheat here (unload the DLL / close your menu) before exit.
             std::exit(1);
         }
+        auth->heartbeat("ok");
     }
     return 0;
 }
@@ -65,6 +75,7 @@ int main() {
     const std::string apiBase = "https://extended-store.netlify.app";
     const std::string productSlug = "fortnite-external"; // change for your product
     extended::Auth auth(apiBase, productSlug);
+    auth.setVersion(kLoaderVersion);
 
     std::cout << "=====================================\n";
     std::cout << "  EXTENDED LOADER\n";
@@ -84,12 +95,26 @@ int main() {
         return 1;
     }
 
+    auth.heartbeat("ok");
+
+    std::string latestVersion;
+    std::string versionNotes;
+    std::string versionError;
+    if (auth.fetchLatestVersion(latestVersion, versionNotes, versionError) && latestVersion != kLoaderVersion) {
+        std::cout << "    Update  : v" << latestVersion << " is available (you have v" << kLoaderVersion
+                  << "). Download it from your order page.\n";
+        if (!versionNotes.empty()) std::cout << "    Notes   : " << versionNotes << "\n";
+    }
+
     if (!start_license_guard(auth)) {
         std::cout << "\n[-] Could not start the license guard.\n";
         return 1;
     }
 
-    open_cheat(auth);
+    const bool started = open_cheat(auth);
+    if (!started) {
+        auth.heartbeat("inject_failed", "inject_failed", "open_cheat returned false");
+    }
 
     // If open_cheat() returns, keep the loader alive so the guard thread keeps running.
     for (;;) {

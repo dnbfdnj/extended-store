@@ -2,7 +2,16 @@ import { useEffect, useMemo, useState, type FormEvent } from 'react';
 import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import { ArrowUpRight, BoltIcon, CheckIcon, ShieldIcon, Spinner } from '../components';
 import { useConfig } from '../config';
-import { api, formatPrice, postJson, priceIsPending, priceSuffix, salePercent, type Product } from '../lib';
+import {
+  api,
+  formatPrice,
+  postJson,
+  priceIsPending,
+  priceSuffix,
+  salePercent,
+  type CheckoutQuote,
+  type Product,
+} from '../lib';
 
 type CheckoutResponse =
   | { mode: 'demo'; orderRef: string; token: string }
@@ -19,6 +28,31 @@ export default function Checkout() {
   const [submitting, setSubmitting] = useState(false);
   const [formError, setFormError] = useState('');
   const [planSlug, setPlanSlug] = useState('');
+  const [couponInput, setCouponInput] = useState('');
+  const [appliedCoupon, setAppliedCoupon] = useState('');
+  const [quote, setQuote] = useState<CheckoutQuote | null>(null);
+  const [quoteLoading, setQuoteLoading] = useState(false);
+  const [couponError, setCouponError] = useState('');
+  const [refCode, setRefCode] = useState('');
+
+  useEffect(() => {
+    const fromUrl = (searchParams.get('ref') ?? '').trim().toUpperCase();
+    if (fromUrl) {
+      try {
+        window.localStorage.setItem('extended_ref', fromUrl);
+      } catch {
+        // Ignore private mode storage errors.
+      }
+      setRefCode(fromUrl);
+      return;
+    }
+    try {
+      const saved = (window.localStorage.getItem('extended_ref') ?? '').trim().toUpperCase();
+      if (saved) setRefCode(saved);
+    } catch {
+      // Ignore private mode storage errors.
+    }
+  }, [searchParams]);
 
   useEffect(() => {
     let active = true;
@@ -61,6 +95,63 @@ export default function Checkout() {
   const canPay = Boolean(selected && selectedPlan) && !pending && config.checkoutOpen;
   const singlePlan = (selected?.plans?.length ?? 0) === 1;
 
+  useEffect(() => {
+    setPlanSlug('');
+    setAppliedCoupon('');
+    setCouponInput('');
+    setCouponError('');
+    setQuote(null);
+  }, [selected?.id]);
+
+  useEffect(() => {
+    if (!selected || !selectedPlan || pending) {
+      setQuote(null);
+      setQuoteLoading(false);
+      return;
+    }
+    let active = true;
+    setQuoteLoading(true);
+    setCouponError('');
+    postJson<CheckoutQuote>('/api/checkout/quote', {
+      productId: selected.id,
+      plan: selectedPlan.slug,
+      coupon: appliedCoupon,
+      ref: refCode,
+    })
+      .then((result) => {
+        if (!active) return;
+        setQuote(result);
+        setQuoteLoading(false);
+      })
+      .catch((err) => {
+        if (!active) return;
+        setQuote(null);
+        setQuoteLoading(false);
+        if (appliedCoupon) {
+          setCouponError(err instanceof Error ? err.message : 'That coupon code is not valid.');
+        }
+      });
+    return () => {
+      active = false;
+    };
+  }, [selected, selectedPlan, appliedCoupon, refCode, pending]);
+
+  function applyCoupon() {
+    const next = couponInput.trim().toUpperCase();
+    setAppliedCoupon(next);
+    if (!next) setCouponError('');
+  }
+
+  function clearReferral(showNotice: boolean) {
+    try {
+      window.localStorage.removeItem('extended_ref');
+    } catch {
+      // Ignore private mode storage errors.
+    }
+    setRefCode('');
+    if (showNotice) setCouponError('Saved referral code removed. Referral discounts are for new buyers only.');
+  }
+
   async function handleSubmit(event: FormEvent) {
     event.preventDefault();
     if (!selected || !selectedPlan || submitting || pending) return;
@@ -76,17 +167,38 @@ export default function Checkout() {
         productId: selected.id,
         plan: selectedPlan.slug,
         email: trimmed,
+        ...(quote?.source === 'coupon' && appliedCoupon ? { coupon: appliedCoupon } : {}),
+        ...(quote?.source === 'referral' && refCode ? { ref: refCode } : {}),
       });
+      try {
+        window.localStorage.removeItem('extended_ref');
+      } catch {
+        // Ignore private mode storage errors.
+      }
       if (result.mode === 'stripe') {
         window.location.assign(result.url);
         return;
       }
       navigate(`/order/${encodeURIComponent(result.orderRef)}?t=${encodeURIComponent(result.token)}`);
     } catch (err) {
-      setFormError(err instanceof Error ? err.message : 'Checkout failed. Please try again.');
+      const message = err instanceof Error ? err.message : 'Checkout failed. Please try again.';
+      // A saved referral link must never block a returning buyer. Drop it and
+      // let them check out at the normal price (or with another code).
+      if (/new buyers only/i.test(message) && refCode && !appliedCoupon) {
+        clearReferral(true);
+        setFormError('');
+        setSubmitting(false);
+        return;
+      }
+      setFormError(message);
       setSubmitting(false);
     }
   }
+
+  const currency = selectedPlan?.currency || selected?.currency || 'USD';
+  const totalCents = quote?.totalCents ?? selectedPlan?.price_cents ?? 0;
+  const activeDiscount = quote?.discountCents ?? 0;
+  const quotePending = quoteLoading && (Boolean(appliedCoupon) || Boolean(refCode));
 
   return (
     <div className="container checkout-page">
@@ -108,7 +220,7 @@ export default function Checkout() {
         <h1>
           Pick your term. <em className="serif-accent">Lock it in.</em>
         </h1>
-        <p>One email, one payment, one private order page with your key.</p>
+        <p>One email, one payment, one private order page with your key. Connect Discord after payment to get your Customer role and a DM.</p>
       </div>
 
       {loading ? (
@@ -180,6 +292,57 @@ export default function Checkout() {
                 </li>
               ))}
             </ul>
+
+            <div className="coupon-box">
+              <label className="field">
+                <span>Coupon or referral code <em>optional</em></span>
+                <div className="coupon-row">
+                  <input
+                    type="text"
+                    name="coupon"
+                    placeholder="SAVE-CODE or REF-CODE"
+                    value={couponInput}
+                    onChange={(event) => setCouponInput(event.target.value.toUpperCase())}
+                    autoCapitalize="characters"
+                    spellCheck={false}
+                  />
+                  <button type="button" className="btn btn-outline btn-small" onClick={applyCoupon}>
+                    Apply
+                  </button>
+                </div>
+              </label>
+              {couponError ? (
+                <div className="form-error" role="alert">
+                  {couponError}
+                </div>
+              ) : quote?.discountCents && quote.source === 'coupon' ? (
+                <div className="notice notice-good coupon-applied">
+                  <CheckIcon size={16} />
+                  <span>
+                    <strong>{quote.code}</strong> · {quote.message}
+                  </span>
+                </div>
+              ) : quote?.discountCents && quote.source === 'referral' ? (
+                <div className="notice notice-good coupon-applied">
+                  <CheckIcon size={16} />
+                  <span>
+                    <strong>{quote.code}</strong> · {quote.message}
+                  </span>
+                  <button
+                    type="button"
+                    className="text-link coupon-remove"
+                    onClick={() => clearReferral(false)}
+                  >
+                    Remove
+                  </button>
+                </div>
+              ) : refCode && !appliedCoupon && !quoteLoading ? (
+                <p className="fine-print">
+                  Referral code <code>{refCode}</code> was not applied. It is for new buyers on their first order.
+                </p>
+              ) : null}
+            </div>
+
             <div className="summary-total">
               <div>
                 <span className="summary-total-label">
@@ -188,18 +351,25 @@ export default function Checkout() {
                 <span className="summary-total-sub">
                   {pending
                     ? 'Price to be announced'
-                    : discount > 0 && wasPrice > 0
-                      ? `${priceSuffix(selectedPlan)} · was ${formatPrice(wasPrice, selectedPlan.currency || selected.currency)}`
-                      : priceSuffix(selectedPlan)}
+                    : activeDiscount > 0
+                      ? `You save ${formatPrice(activeDiscount, currency)}`
+                      : discount > 0 && wasPrice > 0
+                        ? `${priceSuffix(selectedPlan)} · was ${formatPrice(wasPrice, currency)}`
+                        : priceSuffix(selectedPlan)}
                 </span>
               </div>
-              <strong>{formatPrice(selectedPlan.price_cents, selectedPlan.currency || selected.currency)}</strong>
+              <span className="summary-total-price">
+                {activeDiscount > 0 ? (
+                  <s className="price-was">{formatPrice(selectedPlan.price_cents, currency)}</s>
+                ) : null}
+                <strong>{formatPrice(totalCents, currency)}</strong>
+              </span>
             </div>
             <div className="summary-note">
               <BoltIcon size={18} />
               <span>
-                Your license key and Discord link code appear immediately after payment. The key runs
-                for the term you pick.
+                Your license key appears immediately after payment. Press “Connect Discord” on your order page
+                to link your account, get your Customer role, and receive your key by DM.
               </span>
             </div>
           </section>
@@ -258,6 +428,11 @@ export default function Checkout() {
                     disabled={submitting || pending}
                   />
                 </label>
+                {quotePending ? (
+                  <div className="quote-loading">
+                    <Spinner label="Checking your code…" />
+                  </div>
+                ) : null}
                 {formError ? (
                   <div className="form-error" role="alert">
                     {formError}
@@ -266,7 +441,7 @@ export default function Checkout() {
                 <button
                   type="submit"
                   className="btn btn-primary btn-large btn-block"
-                  disabled={submitting || pending}
+                  disabled={submitting || pending || quotePending}
                 >
                   {submitting ? (
                     <>
@@ -275,12 +450,12 @@ export default function Checkout() {
                     </>
                   ) : config.paymentsMode === 'stripe' ? (
                     <>
-                      Continue to payment · {formatPrice(selectedPlan.price_cents, selectedPlan.currency || selected.currency)}
+                      Continue to payment · {formatPrice(totalCents, currency)}
                       <ArrowUpRight size={18} />
                     </>
                   ) : (
                     <>
-                      Place test order · {formatPrice(selectedPlan.price_cents, selectedPlan.currency || selected.currency)}
+                      Place test order · {formatPrice(totalCents, currency)}
                       <ArrowUpRight size={18} />
                     </>
                   )}
@@ -303,7 +478,7 @@ export default function Checkout() {
                 </Link>
                 <p className="order-copy-hint">
                   Tell staff: <strong>{selected.name} · {selectedPlan.label}</strong> ·{' '}
-                  {formatPrice(selectedPlan.price_cents, selectedPlan.currency || selected.currency)}
+                  {formatPrice(totalCents, currency)}
                 </p>
               </div>
             ) : null}
@@ -315,7 +490,8 @@ export default function Checkout() {
               <Link to="/support" className="text-link">
                 Open a ticket
               </Link>
-              .
+              . See our <Link to="/refunds" className="text-link">refund policy</Link> and{' '}
+              <Link to="/terms" className="text-link">terms</Link>.
             </p>
           </section>
         </div>

@@ -27,7 +27,9 @@ g++ -std=c++17 main.cpp -lwinhttp -o main.exe
 
 1. `Auth auth(apiBase, productSlug)` takes the store URL and the product slug.
    Slugs: `fortnite-external`, `rust-external`, `minecraft-external`,
-   `roblox-loader`. Admin → Keys puts the right slug in each key's C++ code.
+   `roblox-loader`. Admin → Keys puts the right product slug in each key's C++ code.
+   An **All-Access Pass** key works for any of the four slugs. Call
+   `auth.setVersion(kLoaderVersion)` so heartbeats and version checks carry your build.
 2. `login(key)` sends `POST /api/auth/login` with the key, a device ID and the
    product slug. The server checks the paid order and that the key belongs to
    this product. A key for another product gets HTTP 403 `product_mismatch`.
@@ -37,7 +39,13 @@ g++ -std=c++17 main.cpp -lwinhttp -o main.exe
    `open_cheat()`. The guard calls `check()` every 5 minutes; `check()` returns
    `false` when the key is revoked, expired, reset, logged out, or the network
    fails. The example closes the loader on a failed check.
-5. Staff can revoke, restore or reset the device in **Admin → Keys**.
+5. After login and after each successful `check()`, the loader sends a
+   heartbeat (`auth.heartbeat("ok")`). If `open_cheat()` returns `false`, the
+   example sends `auth.heartbeat("inject_failed", "inject_failed", "...")`.
+   Heartbeats never bind a device; the key must already be logged in on that PC.
+6. After login the example calls `auth.fetchLatestVersion(...)` and prints an
+   update notice when the store has a newer loader build. This is not fatal.
+7. Staff can revoke, restore or reset the device in **Admin → Keys**.
 
 ## API
 
@@ -48,6 +56,8 @@ Base URL: `https://extended-store.netlify.app`
 | `POST /api/auth/login` | `{ "key": "EXTD-...", "hwid": "device-id", "product": "fortnite-external" }` | `success`, `sessionToken`, `product`, `productSlug`, `plan`, `expiresAt`, `daysLeft` |
 | `POST /api/auth/check` | `{ "sessionToken": "...", "hwid": "device-id" }` | `success`, `valid`, `sessionExpiresAt`, license info |
 | `POST /api/auth/logout` | `{ "sessionToken": "..." }` | `success`, closes the session |
+| `POST /api/loader/heartbeat` | `{ "key": "EXTD-...", "hwid": "...", "product": "fortnite-external", "sessionToken": "...", "version": "1.0.0", "state": "ok", "errorCode": "", "message": "" }` | `success` |
+| `GET /api/loader/version?product=fortnite-external` | (no body) | `success`, `product`, `version`, `notes` |
 
 - `hwid`: 6–128 letters, numbers, `-`, `_`, `.` or `:`. `getHwid()` builds one for you.
 - `product`: required on login. Must match the product on the paid order.
@@ -57,4 +67,6 @@ Base URL: `https://extended-store.netlify.app`
 - Failed logins are rate limited per IP after 12 bad tries in 10 minutes. A
   valid key is never blocked by the rate limit.
 - `check()` returns `false` on network errors too. Retry logic is up to your loader.
+- `heartbeat(state, errorCode, message)`: `state` is `ok`, `error`, `inject_failed` or `game_crashed`. The loader sends `ok` after login and after each successful `check()`. The store counts online loaders from heartbeats in the last 10 minutes. If at least 3 different keys report errors in 15 minutes (and at least half of the active keys fail), staff get an alert in Discord in the staff channel. Heartbeats stop if the session token is missing or empty.
+- `fetchLatestVersion(version, notes, error)`: reads `GET /api/loader/version?product=<slug>` and stores `latestVersion()`. Compare it with `loaderVersion()` and tell the user to download the new build from their order page. The store sets the latest version per product in the owner console; `kLoaderVersion` in `main.cpp` is the build string you ship.
 - Never put tokens, Stripe keys or `.env.local` in the loader.

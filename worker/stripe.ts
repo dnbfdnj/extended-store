@@ -1,5 +1,5 @@
 import { timingSafeEqual, truncateText } from './db';
-import type { Env, OrderRow, Product, ProductPlan } from './types';
+import type { Env, OrderRow, Product, ProductPlan, RenewalRow } from './types';
 
 export type PaymentsMode = 'stripe' | 'demo';
 
@@ -54,7 +54,7 @@ export async function createStripeCheckoutSession(
   params.set('line_items[0][quantity]', '1');
   const currency = plan.currency || product.currency;
   params.set('line_items[0][price_data][currency]', currency.toLowerCase());
-  params.set('line_items[0][price_data][unit_amount]', String(plan.price_cents));
+  params.set('line_items[0][price_data][unit_amount]', String(order.amount_cents));
   params.set(
     'line_items[0][price_data][product_data][name]',
     `${product.name} ${product.tier_label} — ${plan.label}`,
@@ -79,6 +79,69 @@ export async function createStripeCheckoutSession(
     body: params.toString(),
   });
 
+  const data = (await response.json().catch(() => null)) as
+    | { id?: string; url?: string; error?: { message?: string } }
+    | null;
+  if (!response.ok || !data?.id || !data.url) {
+    const detail = data?.error?.message ?? `HTTP ${response.status}`;
+    throw new Error(`Stripe Checkout failed: ${detail}`);
+  }
+  return { id: data.id, url: data.url };
+}
+
+export async function createStripeRenewalSession(
+  env: Env,
+  order: OrderRow,
+  renewal: RenewalRow,
+  product: Product,
+  plan: ProductPlan,
+  origin: string,
+): Promise<{ id: string; url: string }> {
+  const secret = env.STRIPE_SECRET_KEY?.trim();
+  if (!secret) throw new Error('Stripe is not configured');
+  const base = appBase(env, origin);
+  const kindLabel = renewal.kind === 'upgrade' ? 'Upgrade' : 'Renewal';
+  const orderUrl = `${base}/order/${encodeURIComponent(order.order_ref)}?t=${encodeURIComponent(order.access_token)}&renewed=1`;
+  const params = new URLSearchParams();
+  params.set('mode', 'payment');
+  params.set('customer_email', order.email);
+  params.set('client_reference_id', renewal.renewal_ref);
+  params.set('success_url', orderUrl);
+  params.set('cancel_url', `${base}/order/${encodeURIComponent(order.order_ref)}?t=${encodeURIComponent(order.access_token)}`);
+  params.set('line_items[0][quantity]', '1');
+  const currency = plan.currency || product.currency || 'USD';
+  params.set('line_items[0][price_data][currency]', currency.toLowerCase());
+  params.set('line_items[0][price_data][unit_amount]', String(renewal.amount_cents));
+  params.set(
+    'line_items[0][price_data][product_data][name]',
+    `${kindLabel} — ${product.name} ${product.tier_label} · ${renewal.plan_label}`,
+  );
+  params.set(
+    'line_items[0][price_data][product_data][description]',
+    truncateText(
+      renewal.kind === 'upgrade'
+        ? `Upgrade ${order.order_ref} to ${renewal.plan_label}. The term restarts from payment.`
+        : `Extend ${order.order_ref} by ${renewal.plan_label}. Keeps the same key and device lock.`,
+      220,
+    ),
+  );
+  params.set('metadata[kind]', 'renewal');
+  params.set('metadata[renewal_ref]', renewal.renewal_ref);
+  params.set('metadata[order_ref]', order.order_ref);
+  params.set('metadata[renewal_kind]', renewal.kind);
+  params.set('payment_intent_data[metadata][renewal_ref]', renewal.renewal_ref);
+  params.set('payment_intent_data[metadata][order_ref]', order.order_ref);
+
+  const apiBase = (env.STRIPE_API_BASE || 'https://api.stripe.com').replace(/\/+$/, '');
+  const response = await fetch(`${apiBase}/v1/checkout/sessions`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${secret}`,
+      'Content-Type': 'application/x-www-form-urlencoded',
+      'Idempotency-Key': `renewal-${renewal.renewal_ref}`,
+    },
+    body: params.toString(),
+  });
   const data = (await response.json().catch(() => null)) as
     | { id?: string; url?: string; error?: { message?: string } }
     | null;

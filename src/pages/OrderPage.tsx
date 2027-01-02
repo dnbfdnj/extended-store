@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useState, type FormEvent } from 'react';
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import {
   ArrowUpRight,
@@ -7,12 +7,25 @@ import {
   CopyButton,
   DiscordIcon,
   DownloadIcon,
+  KeyIcon,
   ShieldIcon,
+  SparkIcon,
   Spinner,
   StatusBadge,
 } from '../components';
 import { useConfig } from '../config';
-import { ApiError, api, formatDate, formatMoney, type OrderLookupResponse, type PublicOrder } from '../lib';
+import {
+  ApiError,
+  api,
+  formatDate,
+  formatMoney,
+  formatPrice,
+  postJson,
+  type OrderLookupResponse,
+  type Product,
+  type ProductPlan,
+  type PublicOrder,
+} from '../lib';
 
 function LoadingState() {
   return (
@@ -46,17 +59,182 @@ function MissingState({ title, text }: { title: string; text: string }) {
   );
 }
 
-function OrderDetails({ order, token }: { order: PublicOrder; token: string }) {
+function Stars({ rating }: { rating: number }) {
+  const rounded = Math.max(0, Math.min(5, Math.round(rating)));
+  return (
+    <span className="stars" aria-label={`${rating} out of 5 stars`}>
+      {[1, 2, 3, 4, 5].map((value) => (
+        <span key={value} className={value <= rounded ? 'star on' : 'star'} aria-hidden="true">
+          ★
+        </span>
+      ))}
+    </span>
+  );
+}
+
+function OrderDetails({
+  order,
+  token,
+  onRefresh,
+}: {
+  order: PublicOrder;
+  token: string;
+  onRefresh: () => Promise<void>;
+}) {
   const config = useConfig();
+  const [searchParams] = useSearchParams();
   const linkCommand = order.linkCode ? `/link code:${order.linkCode}` : '';
+  const [notice, setNotice] = useState<{ kind: 'good' | 'warn'; text: string } | null>(null);
+  const [actionMessage, setActionMessage] = useState('');
+  const [actionError, setActionError] = useState('');
+  const [busy, setBusy] = useState<string | null>(null);
+  const [products, setProducts] = useState<Product[]>([]);
+  const [rating, setRating] = useState(5);
+  const [reviewBody, setReviewBody] = useState('');
+  const [reviewError, setReviewError] = useState('');
+  const [reviewBusy, setReviewBusy] = useState(false);
+
+  useEffect(() => {
+    const linked = searchParams.get('linked');
+    const failed = searchParams.get('link_failed');
+    if (linked === '1') {
+      setNotice({ kind: 'good', text: 'Discord linked. Your Customer role and DM are on the way.' });
+    } else if (failed === '1') {
+      setNotice({
+        kind: 'warn',
+        text: 'Discord login did not finish. Join the Discord server first, then press Connect Discord again.',
+      });
+    }
+  }, [searchParams]);
+
+  useEffect(() => {
+    let active = true;
+    api<{ products: Product[] }>('/api/products')
+      .then((data) => {
+        if (active) setProducts(Array.isArray(data.products) ? data.products : []);
+      })
+      .catch(() => undefined);
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const product = products.find((item) => item.slug === order.productSlug) ?? null;
+  const plans: ProductPlan[] = product?.plans ?? [];
+  const planValueCents = order.planValueCents ?? order.amountCents;
+  const upgradePlans = plans.filter((plan) => plan.price_cents > planValueCents);
+  const renewPlans = plans.filter((plan) => plan.slug !== 'lifetime');
+  const lifetime = !order.licenseExpiresAt;
+  const expired = Boolean(order.licenseExpiresAt && Date.parse(order.licenseExpiresAt) <= Date.now());
+  const revoked = order.licenseStatus === 'revoked';
+  const privatePath = `/order/${encodeURIComponent(order.orderRef)}?t=${encodeURIComponent(token)}`;
+  const absolutePrivateUrl = typeof window !== 'undefined' ? `${window.location.origin}${privatePath}` : privatePath;
   const deliveryText =
     order.fulfillmentNote && (config.discordConfigured || order.downloadUrl)
       ? order.fulfillmentNote
       : order.downloadUrl
         ? 'Your download is ready above. Keep your license key safe.'
         : 'No download link is set yet. Open a support ticket with your order reference and the team will hand over the build.';
-  const privatePath = `/order/${encodeURIComponent(order.orderRef)}?t=${encodeURIComponent(token)}`;
-  const absolutePrivateUrl = typeof window !== 'undefined' ? `${window.location.origin}${privatePath}` : privatePath;
+  const connectHref = `/api/discord/oauth/start?order=${encodeURIComponent(order.orderRef)}&t=${encodeURIComponent(token)}`;
+
+  async function handleResend() {
+    if (busy) return;
+    setBusy('resend');
+    setActionError('');
+    setActionMessage('');
+    try {
+      const result = await postJson<{ ok: boolean; sent: boolean; message: string }>('/api/orders/resend', {
+        orderRef: order.orderRef,
+        token,
+      });
+      setActionMessage(result.message || (result.sent ? 'Key sent to your Discord DM.' : 'Could not send the DM.'));
+      await onRefresh();
+    } catch (error) {
+      setActionError(error instanceof Error ? error.message : 'Could not send the key.');
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function handleResetDevice() {
+    if (busy) return;
+    if (!window.confirm('Reset the device lock? Your current PC will be logged out and you can log in on a new PC.')) {
+      return;
+    }
+    setBusy('reset');
+    setActionError('');
+    setActionMessage('');
+    try {
+      const result = await postJson<{ ok: boolean; message: string; order: PublicOrder }>('/api/orders/device-reset', {
+        orderRef: order.orderRef,
+        token,
+      });
+      setActionMessage(result.message || 'Device lock reset. Log in on your new PC.');
+      await onRefresh();
+    } catch (error) {
+      setActionError(error instanceof Error ? error.message : 'Could not reset the device.');
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function handleRenew(plan: ProductPlan, kind: 'renew' | 'upgrade') {
+    if (busy) return;
+    setBusy(`${kind}:${plan.slug}`);
+    setActionError('');
+    setActionMessage('');
+    try {
+      const result = await postJson<{ mode: 'stripe' | 'demo'; url?: string }>('/api/orders/renew', {
+        orderRef: order.orderRef,
+        token,
+        plan: plan.slug,
+        kind,
+      });
+      if (result.mode === 'stripe' && result.url) {
+        window.location.assign(result.url);
+        return;
+      }
+      setActionMessage(
+        kind === 'upgrade'
+          ? `Upgraded to ${plan.label}. Your term restarts from today.`
+          : `Renewed with ${plan.label}. The time was added to the same key.`,
+      );
+      await onRefresh();
+    } catch (error) {
+      setActionError(error instanceof Error ? error.message : 'Could not start the renewal.');
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function handleReview(event: FormEvent) {
+    event.preventDefault();
+    if (reviewBusy) return;
+    setReviewError('');
+    const body = reviewBody.trim();
+    if (rating < 1 || rating > 5) {
+      setReviewError('Pick a star rating from 1 to 5.');
+      return;
+    }
+    if (body.length < 10) {
+      setReviewError('Write at least 10 characters. Short and honest is fine.');
+      return;
+    }
+    if (body.length > 600) {
+      setReviewError('Keep the review under 600 characters.');
+      return;
+    }
+    setReviewBusy(true);
+    try {
+      await postJson('/api/reviews', { orderRef: order.orderRef, token, rating, body });
+      setReviewBody('');
+      await onRefresh();
+    } catch (error) {
+      setReviewError(error instanceof Error ? error.message : 'Could not save the review.');
+    } finally {
+      setReviewBusy(false);
+    }
+  }
 
   return (
     <div className="container order-page">
@@ -73,6 +251,12 @@ function OrderDetails({ order, token }: { order: PublicOrder; token: string }) {
         </p>
       </div>
 
+      {notice ? (
+        <div className={`notice ${notice.kind === 'good' ? 'notice-good' : 'notice-warn'} order-notice`} role="status">
+          <span>{notice.text}</span>
+        </div>
+      ) : null}
+
       <div className="order-grid">
         <div className="order-main">
           <section className="key-card">
@@ -81,88 +265,151 @@ function OrderDetails({ order, token }: { order: PublicOrder; token: string }) {
               <CopyButton value={order.licenseKey ?? ''} label="Copy key" />
             </div>
             <div className="license-value">{order.licenseKey ?? '—'}</div>
-            <div className="key-meta">
+            <div className="key-meta key-meta-4">
               <div>
                 <span>Order</span>
                 <strong className="mono">{order.orderRef}</strong>
               </div>
               <div>
-                <span>License</span>
-                <strong>{order.tierLabel}</strong>
+                <span>Access</span>
+                <strong>
+                  {lifetime ? 'Lifetime' : expired ? 'Expired' : `${order.licenseDaysLeft ?? 0} day${order.licenseDaysLeft === 1 ? '' : 's'} left`}
+                </strong>
               </div>
               <div>
-                <span>Paid</span>
-                <strong>{formatMoney(order.amountCents, order.currency)}</strong>
+                <span>Device</span>
+                <strong>{order.licenseHwid ? 'Locked to 1 PC' : 'Not activated yet'}</strong>
+              </div>
+              <div>
+                <span>Status</span>
+                <strong>
+                  {revoked ? '🔴 Revoked' : expired ? '🟠 Expired' : '🟢 Active'}
+                </strong>
               </div>
             </div>
             <p className="key-note">
-              Use this key in the Extended loader. It locks to one PC on the first login. Need to
-              move to a new PC? Open a support ticket and staff can reset your device.
+              Use this key in the Extended loader. It locks to one PC on the first login; key time starts at
+              payment.
+              {order.licenseExpiresAt ? ` Ends ${formatDate(order.licenseExpiresAt)}.` : ' This key never expires.'}
+              {order.hwidResetAt ? ` Last device reset: ${formatDate(order.hwidResetAt)}.` : ''}
             </p>
+            {(order.licenseHwid || order.discordLinked) ? (
+              <div className="key-actions">
+                {order.discordLinked ? (
+                  <button
+                    type="button"
+                    className="btn btn-outline btn-small"
+                    onClick={() => void handleResend()}
+                    disabled={busy !== null}
+                  >
+                    <DiscordIcon size={15} /> {busy === 'resend' ? 'Sending…' : 'Send key to DM'}
+                  </button>
+                ) : null}
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-small"
+                  onClick={() => void handleResetDevice()}
+                  disabled={busy !== null || !order.licenseHwid}
+                >
+                  <KeyIcon size={15} /> {busy === 'reset' ? 'Resetting…' : 'Reset my device'}
+                </button>
+              </div>
+            ) : null}
+            {expired || revoked ? (
+              <div className={`notice ${revoked ? 'notice-warn' : 'notice-warn'} key-expired-notice`}>
+                <span>
+                  {revoked
+                    ? 'This key was revoked. Open a support ticket if you think this is a mistake.'
+                    : 'This key has expired. Renew below to keep the same key and device lock.'}
+                </span>
+              </div>
+            ) : null}
           </section>
 
-          {config.discordConfigured ? (
+          {(actionMessage || actionError) && (
+            <div className={`notice ${actionError ? 'notice-warn' : 'notice-good'}`} role="status">
+              <span>{actionError || actionMessage}</span>
+            </div>
+          )}
+
+          {config.discordLinkEnabled !== false && config.discordConfigured ? (
             <section className="panel link-panel">
               <div className="panel-head">
                 <span className="icon-badge">
                   <DiscordIcon size={20} />
                 </span>
                 <div>
-                  <h2>Link Discord</h2>
-                  <p>So support knows this license belongs to you before you open a ticket.</p>
+                  <h2>Discord</h2>
+                  <p>
+                    Link your account to get the <strong>Customer</strong> role, private customer channels, and
+                    your key and download links by DM.
+                  </p>
                 </div>
               </div>
-              <ol className="link-steps">
-                <li>
-                  <span className="step-index">1</span>
+              {order.discordLinked ? (
+                <div className="discord-linked-box">
                   <div>
-                    <strong>Join the Extended Discord server.</strong>
-                    {config.discordInviteUrl ? (
-                      <a
-                        className="btn btn-outline btn-small step-button"
-                        href={config.discordInviteUrl}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                      >
-                        Join the Discord <ArrowUpRight size={15} />
-                      </a>
-                    ) : (
-                      <p>Use the invite from your purchase confirmation, or ask support for the server invite.</p>
-                    )}
+                    <span className="mono side-label">LINKED ACCOUNT</span>
+                    <strong>
+                      {order.discordUsername ? `@${order.discordUsername}` : 'Discord account linked'}
+                    </strong>
                   </div>
-                </li>
-                <li>
-                  <span className="step-index">2</span>
-                  <div>
-                    <strong>Run this command in any bot channel.</strong>
-                    {order.linkCode ? (
-                      <div className="copy-field">
-                        <code>{linkCommand}</code>
-                        <CopyButton value={linkCommand} label="Copy command" />
-                      </div>
-                    ) : (
-                      <p>No link code was issued for this order. Open a ticket for help.</p>
-                    )}
-                  </div>
-                </li>
-                <li>
-                  <span className="step-index">3</span>
-                  <div>
-                    <strong>You&apos;re linked.</strong>
-                    <p>
-                      Run <code>/orders</code> to check your licenses, or <code>/support</code> to open a
-                      ticket with your purchases attached.
-                    </p>
-                  </div>
-                </li>
-              </ol>
-              {order.linkCode ? (
-                <div className="link-code-row">
-                  <span>Link code</span>
-                  <strong className="mono">{order.linkCode}</strong>
-                  <CopyButton value={order.linkCode} label="Copy code" />
+                  <span className={`badge ${order.discordRoleGranted ? 'badge-paid' : 'badge-pending'}`}>
+                    {order.discordRoleGranted ? 'Customer role active' : 'Join the Discord to get the role'}
+                  </span>
                 </div>
-              ) : null}
+              ) : (
+                <div className="connect-discord-box">
+                  <a className="btn btn-primary" href={connectHref}>
+                    <DiscordIcon size={18} /> Connect Discord <ArrowUpRight size={16} />
+                  </a>
+                  <span className="muted small">One click. Join the Discord server first so the bot can DM you.</span>
+                </div>
+              )}
+              <details className="manual-link">
+                <summary>Link with a code instead</summary>
+                <ol className="link-steps">
+                  <li>
+                    <span className="step-index">1</span>
+                    <div>
+                      <strong>Join the Extended Discord server.</strong>
+                      {config.discordInviteUrl ? (
+                        <a
+                          className="btn btn-outline btn-small step-button"
+                          href={config.discordInviteUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                        >
+                          Join the Discord <ArrowUpRight size={15} />
+                        </a>
+                      ) : (
+                        <p>Use the invite from your purchase confirmation, or ask support for the server invite.</p>
+                      )}
+                    </div>
+                  </li>
+                  <li>
+                    <span className="step-index">2</span>
+                    <div>
+                      <strong>Run this command in any bot channel.</strong>
+                      {order.linkCode ? (
+                        <div className="copy-field">
+                          <code>{linkCommand}</code>
+                          <CopyButton value={linkCommand} label="Copy command" />
+                        </div>
+                      ) : (
+                        <p>No link code was issued for this order. Open a ticket for help.</p>
+                      )}
+                    </div>
+                  </li>
+                </ol>
+                {order.linkCode ? (
+                  <div className="link-code-row">
+                    <span>Link code</span>
+                    <strong className="mono">{order.linkCode}</strong>
+                    <CopyButton value={order.linkCode} label="Copy code" />
+                  </div>
+                ) : null}
+              </details>
             </section>
           ) : (
             <section className="panel link-panel">
@@ -181,6 +428,70 @@ function OrderDetails({ order, token }: { order: PublicOrder; token: string }) {
             </section>
           )}
 
+          {plans.length > 0 && !revoked && !lifetime ? (
+            <section className="panel renew-panel">
+              <div className="panel-head">
+                <span className="icon-badge">
+                  <SparkIcon size={20} />
+                </span>
+                <div>
+                  <h2>Renew or upgrade</h2>
+                  <p>
+                    Renew adds time to the same key and keeps your device lock. Upgrade pays the price
+                    difference and restarts your term from today.
+                  </p>
+                </div>
+              </div>
+              <div className="renew-grid">
+                {renewPlans.map((plan) => (
+                  <div className="renew-card" key={`renew-${plan.slug}`}>
+                    <div>
+                      <strong>{plan.label}</strong>
+                      <span className="muted small">Add {plan.label.toLowerCase()} to the same key</span>
+                    </div>
+                    <button
+                      type="button"
+                      className="btn btn-outline btn-small"
+                      disabled={busy !== null}
+                      onClick={() => void handleRenew(plan, 'renew')}
+                    >
+                      {busy === `renew:${plan.slug}` ? 'Starting…' : `Renew · ${formatPrice(plan.price_cents, plan.currency || order.currency)}`}
+                    </button>
+                  </div>
+                ))}
+              </div>
+              {upgradePlans.length > 0 ? (
+                <>
+                  <span className="mono side-label renew-upgrade-label">UPGRADE TO A LONGER TERM</span>
+                  <div className="renew-grid">
+                    {upgradePlans.map((plan) => (
+                      <div className="renew-card renew-card-upgrade" key={`upgrade-${plan.slug}`}>
+                        <div>
+                          <strong>{plan.label}</strong>
+                          <span className="muted small">New term from today</span>
+                        </div>
+                        <button
+                          type="button"
+                          className="btn btn-primary btn-small"
+                          disabled={busy !== null}
+                          onClick={() => void handleRenew(plan, 'upgrade')}
+                        >
+                          {busy === `upgrade:${plan.slug}`
+                            ? 'Starting…'
+                            : `Upgrade · ${formatPrice(Math.max(50, plan.price_cents - planValueCents), plan.currency || order.currency)}`}
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                  <p className="fine-print">
+                    Upgrade price is the difference between the new plan and your current plan. The loader
+                    shows the final amount before payment.
+                  </p>
+                </>
+              ) : null}
+            </section>
+          ) : null}
+
           <section className="panel delivery-panel">
             <div className="panel-head">
               <span className="icon-badge">
@@ -188,19 +499,29 @@ function OrderDetails({ order, token }: { order: PublicOrder; token: string }) {
               </span>
               <div>
                 <h2>Your build</h2>
-                <p>Download link and delivery notes for this license.</p>
+                <p>Download link, loader version, and delivery notes for this license.</p>
               </div>
             </div>
-            {order.downloadUrl ? (
-              <a
-                className="btn btn-primary"
-                href={order.downloadUrl}
-                target="_blank"
-                rel="noopener noreferrer nofollow"
-              >
-                <DownloadIcon size={18} /> Download loader
-              </a>
-            ) : null}
+            <div className="delivery-version-row">
+              {order.downloadUrl ? (
+                <a
+                  className="btn btn-primary"
+                  href={order.downloadUrl}
+                  target="_blank"
+                  rel="noopener noreferrer nofollow"
+                >
+                  <DownloadIcon size={18} /> Download loader
+                </a>
+              ) : null}
+              <Link to="/guides" className="btn btn-outline">
+                <SparkIcon size={18} /> Setup guide
+              </Link>
+              {order.loaderVersion ? (
+                <span className="mono version-pill">LOADER v{order.loaderVersion}</span>
+              ) : (
+                <span className="mono version-pill muted">LATEST BUILD</span>
+              )}
+            </div>
             <p className="delivery-note">{deliveryText}</p>
             <div className="delivery-actions">
               <Link
@@ -213,6 +534,66 @@ function OrderDetails({ order, token }: { order: PublicOrder; token: string }) {
                 Track another order
               </Link>
             </div>
+          </section>
+
+          <section className="panel review-panel">
+            <div className="panel-head">
+              <span className="icon-badge">
+                <SparkIcon size={20} />
+              </span>
+              <div>
+                <h2>Your review</h2>
+                <p>Only paid buyers can review. Your review helps other players trust the store.</p>
+              </div>
+            </div>
+            {order.review ? (
+              <div className="submitted-review">
+                <div className="review-top">
+                  <Stars rating={order.review.rating} />
+                  <span className="mono review-date">{formatDate(order.review.created_at, false)}</span>
+                </div>
+                <p className="review-body">“{order.review.body}”</p>
+                <span className="muted small">Thanks for sharing your experience.</span>
+              </div>
+            ) : (
+              <form className="review-form" onSubmit={handleReview}>
+                <div className="rating-picker" role="group" aria-label="Star rating">
+                  {[1, 2, 3, 4, 5].map((value) => (
+                    <button
+                      key={value}
+                      type="button"
+                      className={`star-btn ${value <= rating ? 'active' : ''}`}
+                      aria-label={`${value} star${value === 1 ? '' : 's'}`}
+                      aria-pressed={value <= rating}
+                      onClick={() => setRating(value)}
+                      disabled={reviewBusy}
+                    >
+                      ★
+                    </button>
+                  ))}
+                  <span className="muted small">{rating} / 5</span>
+                </div>
+                <label className="field">
+                  <span>What did you think?</span>
+                  <textarea
+                    rows={3}
+                    placeholder="Tell other buyers how the loader works for you."
+                    value={reviewBody}
+                    onChange={(event) => setReviewBody(event.target.value)}
+                    maxLength={600}
+                    disabled={reviewBusy}
+                  />
+                </label>
+                {reviewError ? (
+                  <div className="form-error" role="alert">
+                    {reviewError}
+                  </div>
+                ) : null}
+                <button type="submit" className="btn btn-primary btn-small" disabled={reviewBusy}>
+                  {reviewBusy ? 'Posting…' : 'Post review'}
+                </button>
+              </form>
+            )}
           </section>
         </div>
 
@@ -249,8 +630,18 @@ function OrderDetails({ order, token }: { order: PublicOrder; token: string }) {
                 <dd>{formatDate(order.paidAt ?? order.createdAt)}</dd>
               </div>
               <div>
+                <dt>Expires</dt>
+                <dd>{order.licenseExpiresAt ? formatDate(order.licenseExpiresAt) : 'Lifetime'}</dd>
+              </div>
+              <div>
                 <dt>Discord</dt>
-                <dd>{order.discordLinked ? 'Linked' : 'Not linked yet'}</dd>
+                <dd>
+                  {order.discordLinked
+                    ? order.discordUsername
+                      ? `@${order.discordUsername}`
+                      : 'Linked'
+                    : 'Not linked yet'}
+                </dd>
               </div>
             </dl>
           </section>
@@ -387,12 +778,29 @@ export default function OrderPage() {
   const [data, setData] = useState<OrderLookupResponse | null>(null);
   const [state, setState] = useState<'loading' | 'ready' | 'missing' | 'error'>('loading');
 
-  useEffect(() => {
+  async function load() {
     if (!ref || !token) {
       setState('missing');
       return;
     }
+    try {
+      const result = await api<OrderLookupResponse>(
+        `/api/orders/lookup?ref=${encodeURIComponent(ref)}&t=${encodeURIComponent(token)}`,
+      );
+      setData(result);
+      setState('ready');
+    } catch (error) {
+      if (error instanceof ApiError && error.status === 404) setState('missing');
+      else setState('error');
+    }
+  }
+
+  useEffect(() => {
     let active = true;
+    if (!ref || !token) {
+      setState('missing');
+      return;
+    }
     api<OrderLookupResponse>(
       `/api/orders/lookup?ref=${encodeURIComponent(ref)}&t=${encodeURIComponent(token)}`,
     )
@@ -410,6 +818,15 @@ export default function OrderPage() {
       active = false;
     };
   }, [ref, token]);
+
+  // Stripe redirects here before the webhook can finish. Refresh shortly after so
+  // a renewal or upgrade appears without the buyer reloading by hand.
+  useEffect(() => {
+    if (searchParams.get('renewed') !== '1' || !ref || !token) return;
+    const timers = [1500, 4500].map((ms) => window.setTimeout(() => void load(), ms));
+    return () => timers.forEach((timer) => window.clearTimeout(timer));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [ref, token, searchParams]);
 
   if (state === 'loading') return <LoadingState />;
   if (state === 'missing') {
@@ -436,5 +853,5 @@ export default function OrderPage() {
       />
     );
   }
-  return <OrderDetails order={data.order} token={data.token} />;
+  return <OrderDetails order={data.order} token={data.token} onRefresh={load} />;
 }

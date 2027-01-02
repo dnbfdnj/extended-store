@@ -20,10 +20,18 @@ import {
   normalizeOrderRef,
   normalizeTicketRef,
   saveTicketDiscordMessage,
+  saveTicketThread,
   truncateText,
   updateTicket,
 } from './db';
 import { discordApi } from './discord-api';
+import {
+  REFERRAL_PERCENT,
+  getOrCreateReferralCode,
+  grantCustomerRole,
+  resetOrderDevice,
+  sendKeyToBuyer,
+} from './store';
 import {
   ensureGuildSettings,
   isDiscordId,
@@ -165,6 +173,13 @@ interface DiscordUser {
   global_name?: string | null;
 }
 
+interface ModalComponent {
+  type?: number;
+  custom_id?: string;
+  value?: string;
+  components?: ModalComponent[];
+}
+
 interface DiscordInteraction {
   id: string;
   type: number;
@@ -172,6 +187,7 @@ interface DiscordInteraction {
     name?: string;
     custom_id?: string;
     options?: Array<{ name: string; value?: string | number | boolean }>;
+    components?: ModalComponent[];
   };
   member?: {
     user?: DiscordUser;
@@ -462,6 +478,15 @@ export async function refreshTicketMessage(env: Env, ticket: TicketRow, origin: 
   }
 }
 
+export async function archiveTicketThread(env: Env, threadId: string | null | undefined): Promise<void> {
+  if (!threadId || !env.DISCORD_BOT_TOKEN?.trim()) return;
+  try {
+    await discordApi(env, 'PATCH', `/channels/${threadId}`, { locked: true, archived: true });
+  } catch (error) {
+    console.error('Ticket thread archive failed:', error instanceof Error ? error.message : 'unknown error');
+  }
+}
+
 export async function notifyTicketReply(
   env: Env,
   ticket: TicketRow,
@@ -469,6 +494,21 @@ export async function notifyTicketReply(
   origin: string,
 ): Promise<void> {
   await refreshTicketMessage(env, ticket, origin);
+  if (ticket.thread_id && env.DISCORD_BOT_TOKEN) {
+    try {
+      await discordApi(env, 'PATCH', `/channels/${ticket.thread_id}`, { archived: false, locked: false }).catch(
+        () => undefined,
+      );
+      const who = ticket.discord_username ? `@${ticket.discord_username}` : ticket.email ?? 'customer';
+      await discordApi(env, 'POST', `/channels/${ticket.thread_id}/messages`, {
+        content: truncateText(`**Website reply from ${who}:**\n${message.body}`, 1900),
+        allowed_mentions: { parse: [] },
+      });
+    } catch (error) {
+      console.error('Ticket thread reply failed:', error instanceof Error ? error.message : 'unknown error');
+    }
+    return;
+  }
   const channelId = env.DISCORD_SUPPORT_CHANNEL_ID;
   if (!channelId || !env.DISCORD_BOT_TOKEN) return;
   try {
@@ -563,11 +603,22 @@ async function handleLink(env: Env, interaction: DiscordInteraction): Promise<Re
   if (!linked.ok) {
     return ephemeral('That link code is already linked to another Discord account.');
   }
+  let roleNote = '';
+  try {
+    const role = await grantCustomerRole(env, {
+      ...order,
+      discord_user_id: user.id,
+      discord_username: user.username,
+    });
+    if (role.granted) roleNote = '\nYou now have the **Customer** role in the server.';
+  } catch {
+    // Role assignment is a bonus; linking still succeeds.
+  }
   return ephemeral(
-    `Linked **${order.order_ref}** to your Discord account.\n` +
+    `Linked **${order.order_ref}** to your Discord account.${roleNote}\n` +
       `**Product:** ${order.product_name} ${order.tier_label}\n` +
       `**License:** \`${order.license_key}\`\n\n` +
-      'Run `/orders` to see your licenses, or `/support` to open a ticket.',
+      'Run `/license` to see your licenses, or `/support` to open a ticket.',
   );
 }
 
@@ -647,6 +698,409 @@ async function handleOrders(env: Env, interaction: DiscordInteraction): Promise<
   const lines = orders.slice(0, 8).map(orderLine);
   const extra = orders.length > 8 ? `\n…and ${orders.length - 8} more.` : '';
   return ephemeral(`**Your licenses (${orders.length})**\n${lines.join('\n')}${extra}`);
+}
+
+function licenseStatusLabel(order: OrderWithProduct): string {
+  if (order.license_status === 'revoked') return 'Revoked';
+  if (order.license_expires_at) {
+    const expires = Date.parse(order.license_expires_at);
+    if (Number.isFinite(expires) && expires <= Date.now()) return 'Expired';
+  }
+  return order.license_activated_at ? 'Active' : 'Unused';
+}
+
+function licenseDaysLeft(order: OrderWithProduct): number | null {
+  if (!order.license_expires_at) return null;
+  const expires = Date.parse(order.license_expires_at);
+  if (!Number.isFinite(expires)) return null;
+  return Math.max(0, Math.ceil((expires - Date.now()) / 86_400_000));
+}
+
+async function handleLicenseCommand(env: Env, interaction: DiscordInteraction): Promise<Response> {
+  const user = interactionUser(interaction);
+  const orders = (await getOrdersByDiscordUser(env.DB, user.id)).filter((order) => order.status === 'paid');
+  if (orders.length === 0) {
+    return ephemeral(
+      'No paid orders are linked to your Discord account yet.\nOpen your order page and press **Connect Discord**, or run `/link` with the code shown there.',
+    );
+  }
+  const lines = orders.slice(0, 5).map((order) => {
+    const days = licenseDaysLeft(order);
+    const expiry = order.license_expires_at
+      ? `ends <t:${Math.floor(Date.parse(order.license_expires_at) / 1000)}:D>`
+      : 'lifetime';
+    const dayText = days === null ? '' : ` · ${days} day${days === 1 ? '' : 's'} left`;
+    return (
+      `\`${order.order_ref}\` · **${order.product_name} ${order.tier_label}**\n` +
+      `Key: \`${order.license_key ?? '—'}\` · ${licenseStatusLabel(order)} · ${expiry}${dayText}\n` +
+      `Device lock: ${order.license_hwid ? 'locked to one PC' : 'not locked yet'}`
+    );
+  });
+  const extra = orders.length > 5 ? `\n…and ${orders.length - 5} more on the store order page.` : '';
+  const rows: Array<{ type: number; components: Button[] }> = [];
+  for (const order of orders.slice(0, 3)) {
+    rows.push({
+      type: MessageComponentTypes.ACTION_ROW,
+      components: [
+        {
+          type: MessageComponentTypes.BUTTON,
+          style: ButtonStyleTypes.SECONDARY,
+          label: truncateText(`Resend key (${order.order_ref})`, 80),
+          custom_id: `license:resend:${order.order_ref}`,
+        },
+        {
+          type: MessageComponentTypes.BUTTON,
+          style: ButtonStyleTypes.DANGER,
+          label: truncateText(`Reset device (${order.order_ref})`, 80),
+          custom_id: `license:reset:${order.order_ref}`,
+        },
+      ],
+    });
+  }
+  return ephemeral(
+    `**Your licenses (${orders.length})**\n${lines.join('\n')}${extra}\n\n` +
+      'Reset device clears the PC lock once every 24 hours. Resend key sends your key by DM.',
+    rows.length > 0 ? rows : undefined,
+  );
+}
+
+async function handleLicenseButton(
+  env: Env,
+  interaction: DiscordInteraction,
+  customId: string,
+  origin: string,
+): Promise<Response> {
+  const match = /^license:(reset|resend):((?:EX|VY)-[A-Z0-9]{8})$/.exec(customId);
+  if (!match) return ephemeral('This license button is not recognized.');
+  const action = match[1];
+  const orderRef = match[2];
+  const user = interactionUser(interaction);
+  const orders = await getOrdersByDiscordUser(env.DB, user.id);
+  const order = orders.find((item) => item.order_ref === orderRef && item.status === 'paid');
+  if (!order) return ephemeral('That license is not linked to your Discord account.');
+  if (action === 'resend') {
+    const sent = await sendKeyToBuyer(env, order, origin);
+    return ephemeral(sent ? `Sent \`${order.order_ref}\` to your DMs.` : 'Could not send a DM. Open the server DMs setting and try again.');
+  }
+  const result = await resetOrderDevice(env, order);
+  if (!result.ok) return ephemeral(result.error ?? 'Could not reset the device.');
+  return ephemeral(
+    `Device lock reset for \`${order.order_ref}\`. Log in on the new PC with your key. You can reset again in 24 hours.`,
+  );
+}
+
+function faqAnswer(topic: string): string {
+  switch (topic) {
+    case 'payment':
+      return (
+        '**Payment**\nCard checkout uses Stripe. Extended never sees your card details. ' +
+        'Sale prices show on the store. If card checkout is closed, open a ticket to order.'
+      );
+    case 'delivery':
+      return (
+        '**Delivery**\nAfter payment your private order page shows your license key and link code. ' +
+        'Press **Connect Discord** on the order page to link your account, get the Customer role and receive your key by DM.'
+      );
+    case 'loader':
+      return (
+        '**Loader**\nDownload the loader from the **Download loader** button on your order page or from your purchase DM. ' +
+        'Open the setup guide at `/guides` on the store for step-by-step help.'
+      );
+    case 'verify':
+      return (
+        '**Verification**\nRun `/verify` in the server. The bot replies with a private one-time link. ' +
+        'Open the link, confirm, and your roles update automatically.'
+      );
+    case 'status':
+      return (
+        '**Tool status**\nThe status board updates itself: green is normal, orange means a new game update needs a check, ' +
+        'and red means do not use. Staff can override it with `/status`.'
+      );
+    case 'refund':
+      return (
+        '**Refunds**\nKeys are digital and start at payment. If a key does not work, open a ticket within 24 hours with your order reference. ' +
+        'Read the full policy at `/refunds` on the store.'
+      );
+    default:
+      return (
+        '**Support help**\nPress a topic button below for a quick answer, or press **Open a ticket** to talk to staff in a private thread. ' +
+        'The bot attaches your linked purchases automatically.'
+      );
+  }
+}
+
+async function handlePricesCommand(env: Env, interaction: DiscordInteraction, origin: string): Promise<Response> {
+  const products = await listProducts(env.DB, true);
+  const lines: string[] = [];
+  for (const product of products) {
+    const plans = product.plans
+      .map((plan) => `• ${plan.label} — ${formatMoney(plan.price_cents, plan.currency || product.currency)}`)
+      .join('\n');
+    lines.push(`**${product.name} ${product.tier_label}**\n${plans}`);
+  }
+  const base = appBase(env, origin);
+  const buttons = products.slice(0, 5).map((product) => ({
+    type: MessageComponentTypes.BUTTON,
+    style: ButtonStyleTypes.LINK,
+    label: truncateText(`Buy ${product.name}`, 80),
+    url: `${base}/checkout?product=${encodeURIComponent(product.slug)}`,
+  }));
+  const content = truncateText(
+    `**Extended prices**\n${lines.join('\n\n')}\n\nSale prices include the current discount.`,
+    1900,
+  );
+  return ephemeral(
+    content,
+    buttons.length > 0 ? [{ type: MessageComponentTypes.ACTION_ROW, components: buttons }] : undefined,
+  );
+}
+
+async function handleFaqCommand(env: Env, interaction: DiscordInteraction): Promise<Response> {
+  const topic = optionValue(interaction, 'topic').toLowerCase() || 'start';
+  return ephemeral(faqAnswer(topic));
+}
+
+async function handleReferralCommand(
+  env: Env,
+  interaction: DiscordInteraction,
+  origin: string,
+): Promise<Response> {
+  const user = interactionUser(interaction);
+  if (!user.id) return ephemeral('Use `/referral` inside the Discord server.');
+  const [verified, paid] = await Promise.all([
+    env.DB.prepare('SELECT 1 AS hit FROM verifications WHERE discord_user_id = ? LIMIT 1')
+      .bind(user.id)
+      .first(),
+    env.DB.prepare("SELECT 1 AS hit FROM orders WHERE discord_user_id = ? AND status = 'paid' LIMIT 1")
+      .bind(user.id)
+      .first(),
+  ]);
+  if (!verified && !paid) {
+    return ephemeral(
+      'Referral codes are for verified members and buyers. Run `/verify` or buy a license first, then run `/referral` again.',
+    );
+  }
+  try {
+    const referral = await getOrCreateReferralCode(env.DB, user.id, user.username);
+    const link = `${appBase(env, origin)}/?ref=${encodeURIComponent(referral.code)}`;
+    return ephemeral(
+      `**Your referral code:** \`${referral.code}\`\n` +
+        `Share link: ${link}\n\n` +
+        `Your friend gets **${REFERRAL_PERCENT}% off** their first order.\n` +
+        `When they buy, you get a **$5.00 coupon** by DM for your next order.\n\n` +
+        `Purchases so far with your code: **${Number(referral.uses ?? 0)}**`,
+      [
+        {
+          type: MessageComponentTypes.ACTION_ROW,
+          components: [
+            {
+              type: MessageComponentTypes.BUTTON,
+              style: ButtonStyleTypes.LINK,
+              label: 'Open store with my code',
+              url: link,
+            },
+          ],
+        },
+      ],
+    );
+  } catch (error) {
+    return ephemeral(
+      `Could not create your referral code: ${error instanceof Error ? error.message.slice(0, 180) : 'unknown error'}`,
+    );
+  }
+}
+
+async function handleSupportPanelButton(interaction: DiscordInteraction): Promise<Response> {
+  if (interaction.data?.custom_id === 'support:open') {
+    return jsonResponse({
+      type: 9,
+      data: {
+        custom_id: 'support:ticket',
+        title: 'Open a support ticket',
+        components: [
+          {
+            type: MessageComponentTypes.ACTION_ROW,
+            components: [
+              {
+                type: 4,
+                custom_id: 'subject',
+                label: 'Subject',
+                style: 1,
+                required: true,
+                max_length: 120,
+                placeholder: 'Short summary of the issue',
+              },
+            ],
+          },
+          {
+            type: MessageComponentTypes.ACTION_ROW,
+            components: [
+              {
+                type: 4,
+                custom_id: 'message',
+                label: 'Message',
+                style: 2,
+                required: true,
+                max_length: 2000,
+                placeholder: 'Describe what is happening',
+              },
+            ],
+          },
+          {
+            type: MessageComponentTypes.ACTION_ROW,
+            components: [
+              {
+                type: 4,
+                custom_id: 'order',
+                label: 'Order reference (optional)',
+                style: 1,
+                required: false,
+                max_length: 16,
+                placeholder: 'EX-XXXXXXXX',
+              },
+            ],
+          },
+        ],
+      },
+    } as unknown as InteractionResponse);
+  }
+  return ephemeral('This button is not recognized.');
+}
+
+function modalValue(interaction: DiscordInteraction, customId: string): string {
+  for (const row of interaction.data?.components ?? []) {
+    const found = (row.components ?? []).find((component) => component.custom_id === customId);
+    if (found) return String(found.value ?? '').trim();
+  }
+  return '';
+}
+
+async function handleModalSubmit(
+  env: Env,
+  interaction: DiscordInteraction,
+  origin: string,
+): Promise<Response> {
+  if (interaction.data?.custom_id !== 'support:ticket') {
+    return ephemeral('This form is not recognized.');
+  }
+  const subject = modalValue(interaction, 'subject');
+  const message = modalValue(interaction, 'message');
+  const orderRef = normalizeOrderRef(modalValue(interaction, 'order'));
+  if (subject.length < 3) return ephemeral('Add a subject with at least 3 characters.');
+  if (message.length < 5) return ephemeral('Add a message with at least 5 characters.');
+  if (subject.length > 120) return ephemeral('Keep the subject under 120 characters.');
+  if (message.length > 2000) return ephemeral('Keep the message under 2000 characters.');
+
+  const user = interactionUser(interaction);
+  const guildId = interaction.guild_id ?? '';
+  const channelId = interaction.channel_id ?? '';
+  if (!user.id) return ephemeral('Use this button inside the Discord server.');
+
+  const orders = (await getOrdersByDiscordUser(env.DB, user.id)).filter((order) => order.status === 'paid');
+  let selected: OrderWithProduct | null = orders[0] ?? null;
+  if (orderRef) {
+    selected = orders.find((order) => order.order_ref === orderRef) ?? null;
+    if (!selected) {
+      return ephemeral(
+        `Order \`${orderRef}\` is not linked to your Discord account. Use **Connect Discord** on the order page first.`,
+      );
+    }
+  }
+
+  const ticket = await createTicket(env.DB, {
+    subject,
+    message,
+    email: selected?.email ?? null,
+    source: 'discord',
+    discordUserId: user.id,
+    discordUsername: user.username,
+    orderRef: selected?.order_ref ?? null,
+  });
+
+  try {
+    if (!channelId) throw new Error('Run this button in the support channel.');
+    const thread = await discordApi<{ id: string }>(env, 'POST', `/channels/${channelId}/threads`, {
+      name: `ticket-${ticket.ticket_ref.toLowerCase()}`,
+      type: 12,
+      invitable: false,
+      auto_archive_duration: 1440,
+    });
+    if (!thread?.id) throw new Error('Discord did not create the thread.');
+    try {
+      await discordApi(env, 'PUT', `/channels/${thread.id}/thread-members/${user.id}`);
+    } catch {
+      // Staff can still add the member; the thread stays private.
+    }
+    const payload = await buildTicketMessage(env, ticket, origin);
+    const mention = env.DISCORD_STAFF_ROLE_ID ? `<@&${env.DISCORD_STAFF_ROLE_ID}> ` : '';
+    const sent = await discordApi<{ id: string }>(env, 'POST', `/channels/${thread.id}/messages`, {
+      ...payload,
+      content: `${mention}New support ticket · \`${ticket.ticket_ref}\``,
+      allowed_mentions: env.DISCORD_STAFF_ROLE_ID
+        ? { parse: [], roles: [env.DISCORD_STAFF_ROLE_ID] }
+        : { parse: [] },
+    });
+    await saveTicketThread(env.DB, ticket.id, thread.id, sent?.id ?? '');
+    return ephemeral(
+      `**Ticket created:** \`${ticket.ticket_ref}\`\nSupport can see your linked purchases. Staff will reply in <#${thread.id}>.`,
+    );
+  } catch (error) {
+    console.error('Ticket thread creation failed:', error instanceof Error ? error.message : 'unknown error');
+    await notifyNewTicket(env, ticket, origin).catch(() => undefined);
+    return ephemeral(
+      `**Ticket created:** \`${ticket.ticket_ref}\`\n` +
+        `Open it here: ${appBase(env, origin)}/support/ticket?ref=${encodeURIComponent(ticket.ticket_ref)}&t=${ticket.access_token}`,
+    );
+  }
+}
+
+export async function postReviewToVouches(
+  env: Env,
+  review: {
+    product_name: string;
+    author_name: string;
+    rating: number;
+    body: string;
+    created_at?: string;
+  },
+): Promise<boolean> {
+  if (!env.DISCORD_BOT_TOKEN?.trim()) return false;
+  try {
+    let guildId = env.DISCORD_GUILD_ID?.trim() ?? '';
+    if (!/^\d{15,22}$/.test(guildId)) {
+      const row = await env.DB.prepare('SELECT guild_id FROM guild_settings ORDER BY updated_at DESC LIMIT 1').first<{
+        guild_id: string;
+      }>();
+      guildId = row?.guild_id ?? '';
+    }
+    if (!/^\d{15,22}$/.test(guildId)) return false;
+    const channels = (await discordApi<GuildChannel[]>(env, 'GET', `/guilds/${guildId}/channels`)) ?? [];
+    const channel = channels.find(
+      (item) => item.type === 0 && normalizeChannelName(item.name).endsWith('vouches'),
+    );
+    if (!channel) return false;
+    const stars = '⭐'.repeat(Math.max(1, Math.min(5, Math.round(review.rating))));
+    await discordApi(env, 'POST', `/channels/${channel.id}/messages`, {
+      embeds: [
+        {
+          title: truncateText(`${stars} Verified review · ${review.product_name}`, 250),
+          description: truncateText(review.body, 1500),
+          color: 0xb26bff,
+          fields: [
+            { name: 'Buyer', value: truncateText(review.author_name, 100), inline: true },
+            { name: 'Product', value: truncateText(review.product_name, 100), inline: true },
+          ],
+          footer: { text: 'Extended · Verified Buyer Review' },
+          timestamp: review.created_at ?? new Date().toISOString(),
+        },
+      ],
+      allowed_mentions: { parse: [] },
+    });
+    return true;
+  } catch (error) {
+    console.error('Vouch post failed:', error instanceof Error ? error.message : 'unknown error');
+    return false;
+  }
 }
 
 async function handleSupport(
@@ -736,6 +1190,13 @@ async function handleStaffTicketCommand(
 
   const tasks = (async () => {
     await refreshTicketMessage(env, refreshed, origin);
+    if (status === 'closed' && refreshed.thread_id) {
+      try {
+        await discordApi(env, 'PATCH', `/channels/${refreshed.thread_id}`, { locked: true, archived: true });
+      } catch (error) {
+        console.error('Ticket thread archive failed:', error instanceof Error ? error.message : 'unknown error');
+      }
+    }
     if (note) await sendStaffReplyDm(env, refreshed, note, origin);
   })().catch((error) =>
     console.error('Ticket update notify failed:', error instanceof Error ? error.message : 'unknown error'),
@@ -1227,6 +1688,15 @@ async function handleButton(
   if (customId.startsWith('giveaway:enter:')) {
     return handleGiveawayButton(env, interaction, customId);
   }
+  if (customId.startsWith('faq:')) {
+    return ephemeral(faqAnswer(customId.slice('faq:'.length)));
+  }
+  if (customId === 'support:open') {
+    return handleSupportPanelButton(interaction);
+  }
+  if (customId.startsWith('license:')) {
+    return handleLicenseButton(env, interaction, customId, origin);
+  }
   const match = /^ticket:(claim|close):((?:ET|VT)-[A-Z0-9]{8})$/.exec(customId);
   if (!match) return ephemeral('This button is not recognized.');
 
@@ -1262,6 +1732,23 @@ async function handleButton(
   const updated = await getTicketByRef(env.DB, ticket.ticket_ref);
   if (!updated) return ephemeral('That ticket no longer exists.');
   const payload = await buildTicketMessage(env, updated, origin);
+  if (action === 'close' && updated.thread_id) {
+    try {
+      await discordApi(env, 'PATCH', `/channels/${updated.thread_id}`, { locked: true, archived: true });
+    } catch (error) {
+      console.error('Ticket thread archive failed:', error instanceof Error ? error.message : 'unknown error');
+    }
+  }
+  if (action === 'claim' && updated.thread_id) {
+    try {
+      await discordApi(env, 'POST', `/channels/${updated.thread_id}/messages`, {
+        content: `<@${user.id}> claimed this ticket.`,
+        allowed_mentions: { parse: [] },
+      });
+    } catch {
+      // The claim already saved; the thread note is optional.
+    }
+  }
   return jsonResponse({ type: InteractionResponseType.UPDATE_MESSAGE, data: payload });
 }
 
@@ -1277,6 +1764,14 @@ async function handleCommand(
       return handleLink(env, interaction);
     case 'orders':
       return handleOrders(env, interaction);
+    case 'license':
+      return handleLicenseCommand(env, interaction);
+    case 'prices':
+      return handlePricesCommand(env, interaction, origin);
+    case 'faq':
+      return handleFaqCommand(env, interaction);
+    case 'referral':
+      return handleReferralCommand(env, interaction, origin);
     case 'support':
       return handleSupport(env, interaction, origin, background);
     case 'verify':
@@ -1316,6 +1811,10 @@ async function handleCommand(
         '**Extended bot commands**\n' +
           '`/link code:<code>` — link a purchase to your Discord account\n' +
           '`/orders` — show your linked licenses\n' +
+          '`/license` — view license status, reset your device lock, or resend your key by DM\n' +
+          '`/prices` — show current plans and prices with buy buttons\n' +
+          '`/faq topic:<payment|delivery|loader|verify|status|refund>` — quick answers to common questions\n' +
+          '`/referral` — get your referral code and share link (friend gets 10% off, you get a $5 coupon)\n' +
           '`/support subject:<text> message:<text> [order:<ref>]` — open a support ticket\n' +
           '`/verify` — get your private verification link\n' +
           '`/update game:<Fortnite|Rust|Minecraft|Roblox> title:<text> details:<text> [link:<url>]` — staff: post an update in `#game-updates`, ping that game role and mark that game Use at Risk\n' +
@@ -1366,6 +1865,9 @@ export async function handleDiscordInteraction(
     }
     if (interaction.type === InteractionType.MESSAGE_COMPONENT) {
       return await handleButton(env, interaction, origin);
+    }
+    if (interaction.type === 5) {
+      return await handleModalSubmit(env, interaction, origin);
     }
     return ephemeral('This interaction type is not supported.');
   } catch (error) {

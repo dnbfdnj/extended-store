@@ -7,9 +7,12 @@ import {
   ensureSchema,
   formatLinkCode,
   getAdminStats,
+  getOrderById,
   getOrderByRef,
   getOrderBySession,
   getPaidOrdersByEmail,
+  getProduct,
+  licenseDaysForPlan,
   getTicketByRef,
   getTicketMessages,
   getTicketOrders,
@@ -29,10 +32,12 @@ import {
   updateTicket,
 } from './db';
 import {
+  archiveTicketThread,
   handleDiscordInteraction,
   notifyNewTicket,
   notifyOrderPaid,
   notifyTicketReply,
+  postReviewToVouches,
   refreshTicketMessage,
   sendStaffReplyDm,
   ticketThreadUrl,
@@ -40,11 +45,43 @@ import {
 import {
   appBase,
   createStripeCheckoutSession,
+  createStripeRenewalSession,
   checkoutOpen,
   paymentsMode,
   stripeReady,
   verifyStripeWebhook,
 } from './stripe';
+import {
+  REFERRAL_PERCENT,
+  applyPaidOrderBenefits,
+  applyRenewalPaid,
+  cancelRenewal,
+  completeDiscordOAuth,
+  createCoupon,
+  createRenewal,
+  createReview,
+  deleteCoupon,
+  discordOAuthConfigured,
+  getPublicToolStatus,
+  getRenewalBySession,
+  getReviewByOrderId,
+  listCoupons,
+  listPublicReviews,
+  listReviewsForAdmin,
+  markRenewalPaid,
+  normalizeCouponCode,
+  quoteCheckout,
+  releaseCouponUse,
+  renewalPrice,
+  reserveCouponUse,
+  resetOrderDevice,
+  runMaintenance,
+  sendKeyToBuyer,
+  setCouponActive,
+  setRenewalSession,
+  setReviewHidden,
+  startDiscordOAuth,
+} from './store';
 import {
   clearAdminCookie,
   hasConfiguredAdmin,
@@ -71,6 +108,7 @@ import { drawDueGiveaways, listPublicGiveaways } from './giveaways';
 import {
   applyLicenseAdminAction,
   licenseCheck,
+  licenseHeartbeat,
   licenseLogin,
   licenseLogout,
   type LicenseAdminAction,
@@ -148,13 +186,19 @@ function publicProduct(product: Product) {
   return rest;
 }
 
-function publicOrder(order: OrderWithProduct) {
+async function buildPublicOrder(db: D1Database, order: OrderWithProduct) {
+  const review = await getReviewByOrderId(db, order.id);
+  const expires = order.license_expires_at ? Date.parse(order.license_expires_at) : NaN;
+  const daysLeft = Number.isFinite(expires)
+    ? Math.max(0, Math.ceil((expires - Date.now()) / 86_400_000))
+    : null;
   return {
     orderRef: order.order_ref,
     email: maskEmail(order.email),
     productName: order.product_name,
     tierLabel: order.tier_label,
     amountCents: order.amount_cents,
+    planValueCents: Number(order.amount_cents) + Number(order.discount_cents ?? 0),
     currency: order.currency,
     status: order.status,
     licenseKey: order.license_key,
@@ -162,6 +206,16 @@ function publicOrder(order: OrderWithProduct) {
     downloadUrl: order.download_url,
     fulfillmentNote: order.fulfillment_note,
     discordLinked: Boolean(order.discord_user_id),
+    productSlug: order.product_slug,
+    licenseExpiresAt: order.license_expires_at,
+    licenseDaysLeft: daysLeft,
+    licenseStatus: order.license_status === 'revoked' ? 'revoked' : 'active',
+    licenseHwid: order.license_hwid,
+    hwidResetAt: order.license_hwid_reset_at,
+    discordUsername: order.discord_username,
+    discordRoleGranted: Boolean(order.discord_role_granted),
+    loaderVersion: order.loader_version,
+    review: review ? { rating: review.rating, body: review.body, created_at: review.created_at } : null,
     createdAt: order.created_at,
     paidAt: order.paid_at,
   };
@@ -236,6 +290,8 @@ app.get('/api/config', (c) => {
     checkoutOpen: checkoutOpen(env),
     stripeTestMode: Boolean(env.STRIPE_SECRET_KEY?.trim().startsWith('sk_test_')),
     discordConfigured,
+    discordLinkEnabled: discordOAuthConfigured(env),
+    referralPercent: REFERRAL_PERCENT,
     discordInviteUrl: safeInviteUrl(env),
     storeUrl: appBase(env, origin),
   });
@@ -251,18 +307,75 @@ app.get('/api/giveaways', async (c) => {
   return c.json({ giveaways });
 });
 
-app.post('/api/checkout', async (c) => {
-  const body = await readJson<{ productId?: unknown; plan?: unknown; planId?: unknown; email?: unknown }>(c);
+app.get('/api/status', async (c) => {
+  return c.json(await getPublicToolStatus(c.env));
+});
+
+app.get('/api/reviews', async (c) => {
+  const product = c.req.query('product') ?? null;
+  const limit = Number(c.req.query('limit') ?? 12) || 12;
+  const data = await listPublicReviews(c.env.DB, product, limit);
+  return c.json({
+    reviews: data.reviews.map((review) => ({
+      id: review.id,
+      author_name: review.author_name,
+      product_name: review.product_name,
+      product_slug: review.product_slug,
+      rating: review.rating,
+      body: review.body,
+      created_at: review.created_at,
+    })),
+    summary: data.summary,
+  });
+});
+
+app.post('/api/reviews', async (c) => {
+  const body = await readJson<{ orderRef?: unknown; token?: unknown; rating?: unknown; body?: unknown }>(c);
   if (!body) return fail(400, 'Invalid request.');
-  const email = normalizeEmail(body.email);
-  if (!validEmail(email)) return fail(400, 'Enter a valid email address.');
+  const ref = normalizeOrderRef(body.orderRef);
+  const token = typeof body.token === 'string' ? body.token : '';
+  const rating = Number(body.rating);
+  const text = typeof body.body === 'string' ? body.body.trim() : '';
+  if (!Number.isInteger(rating) || rating < 1 || rating > 5) {
+    return fail(400, 'Pick a star rating from 1 to 5.');
+  }
+  if (text.length < 10) return fail(400, 'Write at least 10 characters. Short and honest is fine.');
+  if (text.length > 600) return fail(400, 'Keep the review under 600 characters.');
+  const order = await getOrderByRef(c.env.DB, ref);
+  if (!order || !token || !timingSafeEqual(order.access_token, token)) {
+    return fail(404, 'Order not found.');
+  }
+  if (order.status !== 'paid') return fail(400, 'Only paid orders can be reviewed.');
+  const authorName = order.discord_username ? `@${order.discord_username}` : 'Verified buyer';
+  try {
+    const review = await createReview(c.env.DB, {
+      orderId: order.id,
+      productId: order.product_id,
+      productName: order.product_name,
+      authorName,
+      rating,
+      body: text,
+    });
+    await postReviewToVouches(c.env, review).catch(() => undefined);
+    return c.json({ ok: true, review });
+  } catch (error) {
+    return fail(400, error instanceof Error ? error.message : 'Could not save the review.');
+  }
+});
+
+type CheckoutSelection =
+  | { ok: true; product: Product; plan: Product['plans'][number] }
+  | { ok: false; status: number; error: string };
+
+async function findSelection(
+  env: Env,
+  body: { productId?: unknown; plan?: unknown; planId?: unknown },
+): Promise<CheckoutSelection> {
   const productId = Number(body.productId);
-  if (!Number.isInteger(productId)) return fail(400, 'Choose a license first.');
-
-  const products = await listProducts(c.env.DB, true);
+  if (!Number.isInteger(productId)) return { ok: false, status: 400, error: 'Choose a license first.' };
+  const products = await listProducts(env.DB, true);
   const product = products.find((item) => item.id === productId);
-  if (!product) return fail(404, 'That license is not available.');
-
+  if (!product) return { ok: false, status: 404, error: 'That license is not available.' };
   const planSlug = typeof body.plan === 'string' ? body.plan.trim().toLowerCase() : '';
   const planId = Number(body.planId);
   const hasPlanId = Number.isInteger(planId) && planId > 0;
@@ -271,9 +384,59 @@ app.post('/api/checkout', async (c) => {
         (item) => (planSlug && item.slug === planSlug) || (hasPlanId && item.id === planId),
       )
     : product.plans[0];
-  if (!plan) return fail(400, 'That license term is not available. Pick another term.');
+  if (!plan) return { ok: false, status: 400, error: 'That license term is not available. Pick another term.' };
+  return { ok: true, product, plan };
+}
+
+app.post('/api/checkout/quote', async (c) => {
+  const body = await readJson<{ productId?: unknown; plan?: unknown; planId?: unknown; coupon?: unknown; ref?: unknown }>(c);
+  if (!body) return fail(400, 'Invalid request.');
+  const selection = await findSelection(c.env, body);
+  if (!selection.ok) return fail(selection.status, selection.error);
+  if (selection.plan.price_cents <= 0) return fail(409, 'Pricing is not set yet. Checkout opens soon.');
+  try {
+    const quote = await quoteCheckout(c.env.DB, {
+      product: selection.product,
+      plan: selection.plan,
+      couponCode: body.coupon,
+      referralCode: body.ref,
+    });
+    return c.json(quote);
+  } catch (error) {
+    return fail(400, error instanceof Error ? error.message : 'That code is not valid.');
+  }
+});
+
+app.post('/api/checkout', async (c) => {
+  const body = await readJson<{
+    productId?: unknown;
+    plan?: unknown;
+    planId?: unknown;
+    email?: unknown;
+    coupon?: unknown;
+    ref?: unknown;
+  }>(c);
+  if (!body) return fail(400, 'Invalid request.');
+  const email = normalizeEmail(body.email);
+  if (!validEmail(email)) return fail(400, 'Enter a valid email address.');
+  const selection = await findSelection(c.env, body);
+  if (!selection.ok) return fail(selection.status, selection.error);
+  const { product, plan } = selection;
   if (plan.price_cents <= 0) {
     return fail(409, 'Pricing is not set yet. Checkout opens soon.');
+  }
+
+  let quote;
+  try {
+    quote = await quoteCheckout(c.env.DB, {
+      product,
+      plan,
+      couponCode: body.coupon,
+      referralCode: body.ref,
+      email,
+    });
+  } catch (error) {
+    return fail(400, error instanceof Error ? error.message : 'That code is not valid.');
   }
 
   const origin = new URL(c.req.url).origin;
@@ -281,11 +444,32 @@ app.post('/api/checkout', async (c) => {
   if (!checkoutOpen(c.env)) {
     return fail(409, 'Card checkout is not open yet. Join Discord and open a ticket to order.');
   }
-  const order = await createOrder(c.env.DB, product, plan, email, mode);
+  const couponCode = quote.source === 'coupon' ? normalizeCouponCode(body.coupon) || null : null;
+  const referralCode = quote.source === 'referral' ? normalizeCouponCode(body.ref) || null : null;
+  if (couponCode) {
+    // Reserve the use now so two open checkouts cannot share a one-use code.
+    const reserved = await reserveCouponUse(c.env.DB, couponCode);
+    if (!reserved) return fail(400, 'That coupon code has reached its use limit.');
+  }
+  let order: Awaited<ReturnType<typeof createOrder>>;
+  try {
+    order = await createOrder(c.env.DB, product, plan, email, mode, {
+      amountCents: quote.totalCents,
+      discountCents: quote.discountCents,
+      couponCode,
+      referralCode,
+    });
+  } catch (error) {
+    if (couponCode) await releaseCouponUse(c.env.DB, couponCode).catch(() => undefined);
+    throw error;
+  }
 
   if (mode === 'demo') {
     const { order: paid } = await markOrderPaid(c.env.DB, order.id, `demo_${order.order_ref}`);
-    if (paid) await notifyOrderPaid(c.env, paid, origin);
+    if (paid) {
+      await notifyOrderPaid(c.env, paid, origin);
+      await applyPaidOrderBenefits(c.env, paid, origin);
+    }
     return c.json({ mode: 'demo', orderRef: order.order_ref, token: order.access_token });
   }
 
@@ -296,6 +480,7 @@ app.post('/api/checkout', async (c) => {
   } catch (error) {
     console.error('Stripe checkout error:', error instanceof Error ? error.message : 'unknown error');
     await cancelOrder(c.env.DB, order.id);
+    if (couponCode) await releaseCouponUse(c.env.DB, couponCode).catch(() => undefined);
     return fail(502, 'Checkout is temporarily unavailable. Please try again in a moment.');
   }
 });
@@ -311,7 +496,7 @@ app.get('/api/orders/lookup', async (c) => {
       return c.json({ status: order.status });
     }
     // A Checkout Session id is unguessable; the buyer is redirected here by Stripe.
-    return c.json({ status: 'paid', order: publicOrder(order), token: order.access_token });
+    return c.json({ status: 'paid', order: await buildPublicOrder(c.env.DB, order), token: order.access_token });
   }
 
   const ref = normalizeOrderRef(c.req.query('ref'));
@@ -321,7 +506,7 @@ app.get('/api/orders/lookup', async (c) => {
   if (!order || !timingSafeEqual(order.access_token, token)) return fail(404, 'Order not found.');
   return c.json({
     status: order.status,
-    order: publicOrder(order),
+    order: await buildPublicOrder(c.env.DB, order),
     token: order.access_token,
     appUrl: appBase(c.env, origin),
   });
@@ -338,6 +523,149 @@ app.post('/api/orders/recover', async (c) => {
     return fail(404, 'No paid order matches that reference and email.');
   }
   return c.json({ orderRef: order.order_ref, token: order.access_token });
+});
+
+app.post('/api/orders/device-reset', async (c) => {
+  const body = await readJson<{ orderRef?: unknown; token?: unknown }>(c);
+  if (!body) return fail(400, 'Invalid request.');
+  const ref = normalizeOrderRef(body.orderRef);
+  const token = typeof body.token === 'string' ? body.token : '';
+  const order = await getOrderByRef(c.env.DB, ref);
+  if (!order || !token || !timingSafeEqual(order.access_token, token)) return fail(404, 'Order not found.');
+  if (order.status !== 'paid') return fail(400, 'This order is not paid.');
+  const result = await resetOrderDevice(c.env, order);
+  if (!result.ok) return fail(result.retryAt ? 429 : 400, result.error ?? 'Could not reset the device.');
+  const fresh = await getOrderByRef(c.env.DB, order.order_ref);
+  return c.json({
+    ok: true,
+    message: 'Device lock reset. Log in on your new PC.',
+    order: fresh ? await buildPublicOrder(c.env.DB, fresh) : null,
+  });
+});
+
+app.post('/api/orders/resend', async (c) => {
+  const body = await readJson<{ orderRef?: unknown; token?: unknown }>(c);
+  if (!body) return fail(400, 'Invalid request.');
+  const ref = normalizeOrderRef(body.orderRef);
+  const token = typeof body.token === 'string' ? body.token : '';
+  const order = await getOrderByRef(c.env.DB, ref);
+  if (!order || !token || !timingSafeEqual(order.access_token, token)) return fail(404, 'Order not found.');
+  if (order.status !== 'paid' || !order.license_key) return fail(400, 'This order is not paid.');
+  if (!order.discord_user_id) return fail(400, 'Connect Discord first, then resend your key.');
+  const sent = await sendKeyToBuyer(c.env, order, new URL(c.req.url).origin);
+  if (!sent) {
+    return fail(502, 'Could not send the DM. Join the Discord server, allow direct messages, then try again.');
+  }
+  return c.json({ ok: true, sent: true, message: 'License key sent to your Discord DM.' });
+});
+
+app.post('/api/orders/renew', async (c) => {
+  const body = await readJson<{ orderRef?: unknown; token?: unknown; plan?: unknown; kind?: unknown }>(c);
+  if (!body) return fail(400, 'Invalid request.');
+  const ref = normalizeOrderRef(body.orderRef);
+  const token = typeof body.token === 'string' ? body.token : '';
+  const order = await getOrderByRef(c.env.DB, ref);
+  if (!order || !token || !timingSafeEqual(order.access_token, token)) return fail(404, 'Order not found.');
+  if (order.status !== 'paid' || !order.license_key) return fail(400, 'This order is not paid.');
+  if (order.license_status === 'revoked') return fail(400, 'This license was revoked. Open a ticket for help.');
+  const kind = body.kind === 'upgrade' ? 'upgrade' : body.kind === 'renew' ? 'renew' : null;
+  if (!kind) return fail(400, 'Choose renew or upgrade.');
+  const products = await listProducts(c.env.DB, true);
+  const product = products.find((item) => item.slug === order.product_slug);
+  if (!product) return fail(404, 'That product is not available.');
+  const planSlug = typeof body.plan === 'string' ? body.plan.trim().toLowerCase() : '';
+  const plan = product.plans.find((item) => item.slug === planSlug);
+  if (!plan) return fail(400, 'Choose a valid plan.');
+  if (plan.price_cents <= 0) return fail(409, 'Pricing is not set yet.');
+  const paidPlanValue = Number(order.amount_cents) + Number(order.discount_cents ?? 0);
+  if (kind === 'renew' && !order.license_expires_at) {
+    return fail(400, 'This license is lifetime. It does not need a renewal.');
+  }
+  const planDays = licenseDaysForPlan(plan);
+  if (kind === 'renew' && planDays <= 0) {
+    return fail(400, 'Use upgrade to switch to a lifetime license.');
+  }
+  if (kind === 'upgrade' && plan.price_cents <= paidPlanValue) {
+    return fail(400, 'Pick a higher plan to upgrade.');
+  }
+  const origin = new URL(c.req.url).origin;
+  const amount = renewalPrice(order, plan, kind);
+  const renewal = await createRenewal(c.env.DB, {
+    orderId: order.id,
+    kind,
+    planSlug: plan.slug,
+    planLabel: plan.label,
+    days: planDays,
+    amountCents: amount,
+    currency: plan.currency || product.currency || 'USD',
+  });
+  const mode = paymentsMode(c.env);
+  if (mode === 'demo') {
+    const { renewal: paid } = await markRenewalPaid(c.env.DB, renewal.id);
+    if (paid) {
+      const updated = await applyRenewalPaid(c.env, paid);
+      if (updated) await sendKeyToBuyer(c.env, updated, origin).catch(() => undefined);
+    }
+    return c.json({ mode: 'demo', orderRef: order.order_ref, token: order.access_token });
+  }
+  if (!checkoutOpen(c.env)) {
+    await cancelRenewal(c.env.DB, renewal.id);
+    return fail(409, 'Card checkout is not open yet. Join Discord and open a ticket to renew.');
+  }
+  try {
+    const session = await createStripeRenewalSession(c.env, order, renewal, product, plan, origin);
+    await setRenewalSession(c.env.DB, renewal.id, session.id);
+    return c.json({ mode: 'stripe', url: session.url });
+  } catch (error) {
+    console.error('Stripe renewal error:', error instanceof Error ? error.message : 'unknown error');
+    await cancelRenewal(c.env.DB, renewal.id);
+    return fail(502, 'Checkout is temporarily unavailable. Please try again in a moment.');
+  }
+});
+
+app.get('/api/discord/oauth/start', async (c) => {
+  const origin = new URL(c.req.url).origin;
+  const base = appBase(c.env, origin);
+  const ref = normalizeOrderRef(c.req.query('order'));
+  const token = c.req.query('t') ?? '';
+  let order: OrderWithProduct | null = null;
+  if (ref && token) {
+    const found = await getOrderByRef(c.env.DB, ref);
+    if (found && timingSafeEqual(found.access_token, token)) order = found;
+  }
+  const failUrl = order
+    ? `${base}/order/${encodeURIComponent(order.order_ref)}?t=${encodeURIComponent(order.access_token)}&link_failed=1`
+    : `${base}/?link_failed=1`;
+  const result = await startDiscordOAuth(c.env, origin, order?.id ?? null).catch(() => ({ error: 'Discord login is not configured.' }));
+  if ('error' in result) return c.redirect(failUrl, 302);
+  return c.redirect(result.url, 302);
+});
+
+app.get('/api/discord/oauth/callback', async (c) => {
+  const origin = new URL(c.req.url).origin;
+  const base = appBase(c.env, origin);
+  const code = c.req.query('code') ?? '';
+  const state = c.req.query('state') ?? '';
+  const result = await completeDiscordOAuth(c.env, origin, code, state).catch(() => ({
+    ok: false as const,
+    error: 'Discord login failed. Try again.',
+  }));
+  if (result.ok) {
+    if (result.order) {
+      return c.redirect(
+        `${base}/order/${encodeURIComponent(result.order.order_ref)}?t=${encodeURIComponent(result.order.access_token)}&linked=1`,
+        302,
+      );
+    }
+    return c.redirect(`${base}/?linked=1`, 302);
+  }
+  if ('orderRef' in result && result.orderRef && result.token) {
+    return c.redirect(
+      `${base}/order/${encodeURIComponent(result.orderRef)}?t=${encodeURIComponent(result.token)}&link_failed=1`,
+      302,
+    );
+  }
+  return c.redirect(`${base}/?link_failed=1`, 302);
 });
 
 app.post('/api/support', async (c) => {
@@ -480,6 +808,40 @@ app.post('/api/auth/logout', async (c) => {
   return licenseResponse(await licenseLogout(c.env, body));
 });
 
+app.post('/api/loader/heartbeat', async (c) => {
+  const body = await readJson<Record<string, unknown>>(c);
+  if (!body) return fail(400, 'Invalid request.');
+  return licenseResponse(await licenseHeartbeat(c.env, body));
+});
+
+app.get('/api/loader/version', async (c) => {
+  const slug = (c.req.query('product') ?? '').trim().toLowerCase();
+  const products = await listProducts(c.env.DB, true);
+  const product = products.find((item) => item.slug === slug);
+  if (!product) return fail(404, 'Product not found.');
+  return c.json({
+    success: true,
+    product: slug,
+    version: product.loader_version || '1.0.0',
+    notes: 'Download the latest build from your order page or purchase DM.',
+  });
+});
+
+app.post('/api/internal/maintenance', async (c) => {
+  const expected = c.env.GUARD_TOKEN?.trim();
+  if (!expected) return fail(503, 'Guard listener is not configured.');
+  const header = c.req.header('authorization') ?? '';
+  const token = header.startsWith('Bearer ') ? header.slice(7).trim() : '';
+  if (!token || !timingSafeEqual(token, expected)) return fail(401, 'Invalid guard token.');
+  try {
+    const summary = await runMaintenance(c.env, new URL(c.req.url).origin);
+    return c.json({ ok: true, ...summary });
+  } catch (error) {
+    console.error('Maintenance failed:', error instanceof Error ? error.message : 'unknown error');
+    return fail(500, 'Maintenance failed.');
+  }
+});
+
 app.post('/api/guard/giveaways/draw', async (c) => {
   const expected = c.env.GUARD_TOKEN?.trim();
   if (!expected) return fail(503, 'Guard listener is not configured.');
@@ -535,12 +897,29 @@ app.post('/api/stripe/webhook', async (c) => {
           order.id,
           object.payment_intent ?? null,
         );
-        if (changed && updated) await notifyOrderPaid(c.env, updated, origin);
+        if (changed && updated) {
+          await notifyOrderPaid(c.env, updated, origin);
+          await applyPaidOrderBenefits(c.env, updated, origin);
+        }
+      } else {
+        const renewal = await getRenewalBySession(c.env.DB, object.id);
+        if (renewal) {
+          const { renewal: paidRenewal, changed } = await markRenewalPaid(c.env.DB, renewal.id);
+          if (changed && paidRenewal) {
+            const updated = await applyRenewalPaid(c.env, paidRenewal);
+            if (updated) await sendKeyToBuyer(c.env, updated, origin).catch(() => undefined);
+          }
+        }
       }
     }
   } else if (event.type === 'checkout.session.expired' && object.id) {
     const order = await getOrderBySession(c.env.DB, object.id);
-    if (order && order.status === 'pending') await cancelOrder(c.env.DB, order.id);
+    if (order && order.status === 'pending') {
+      await cancelOrder(c.env.DB, order.id);
+      if (order.coupon_code) await releaseCouponUse(c.env.DB, order.coupon_code).catch(() => undefined);
+    }
+    const renewal = await getRenewalBySession(c.env.DB, object.id);
+    if (renewal) await cancelRenewal(c.env.DB, renewal.id);
   }
 
   return c.json({ received: true });
@@ -616,12 +995,14 @@ app.get('/api/admin/data', async (c) => {
   const env = c.env;
   const origin = new URL(c.req.url).origin;
   const base = appBase(env, origin);
-  const [stats, orders, tickets, products, guard] = await Promise.all([
+  const [stats, orders, tickets, products, guard, coupons, reviews] = await Promise.all([
     getAdminStats(env.DB),
     listAdminOrders(env.DB),
     listAdminTickets(env.DB),
     listProducts(env.DB, false),
     getGuardOverview(env),
+    listCoupons(env.DB),
+    listReviewsForAdmin(env.DB),
   ]);
 
   const missing: string[] = [];
@@ -669,6 +1050,8 @@ app.get('/api/admin/data', async (c) => {
     tickets,
     products,
     guard,
+    coupons,
+    reviews,
   });
 });
 
@@ -740,6 +1123,7 @@ app.patch('/api/admin/tickets/:ref', async (c) => {
   await addTicketMessage(c.env.DB, ticket.id, 'system', 'Support', `Status changed to ${label}.`);
   const origin = new URL(c.req.url).origin;
   await refreshTicketMessage(c.env, updated, origin);
+  if (status === 'closed') await archiveTicketThread(c.env, updated.thread_id);
   return c.json({ ok: true, ticket: publicTicket((await getTicketByRef(c.env.DB, ticket.ticket_ref)) ?? updated) });
 });
 
@@ -805,7 +1189,7 @@ app.patch('/api/admin/licenses/:key', async (c) => {
 app.patch('/api/admin/products/:id', async (c) => {
   const id = Number(c.req.param('id'));
   if (!Number.isInteger(id)) return fail(400, 'Invalid product.');
-  const body = await readJson<{ downloadUrl?: unknown; fulfillmentNote?: unknown }>(c);
+  const body = await readJson<{ downloadUrl?: unknown; fulfillmentNote?: unknown; loaderVersion?: unknown }>(c);
   if (!body) return fail(400, 'Invalid request.');
 
   let downloadUrl = typeof body.downloadUrl === 'string' ? body.downloadUrl.trim() : '';
@@ -823,13 +1207,79 @@ app.patch('/api/admin/products/:id', async (c) => {
   const fulfillmentNote =
     typeof body.fulfillmentNote === 'string' ? body.fulfillmentNote.trim() : '';
   if (fulfillmentNote.length > 500) return fail(400, 'Keep the delivery note under 500 characters.');
+  let loaderVersion: string | null | undefined;
+  if (body.loaderVersion !== undefined) {
+    const raw = typeof body.loaderVersion === 'string' ? body.loaderVersion.trim() : '';
+    if (raw.length > 20) return fail(400, 'Keep the loader version under 20 characters.');
+    loaderVersion = raw || null;
+  }
 
   const product = await updateProductFulfillment(c.env.DB, id, {
     downloadUrl: downloadUrl || null,
     fulfillmentNote: truncateText(fulfillmentNote, 500) || null,
   });
   if (!product) return fail(404, 'Product not found.');
-  return c.json({ ok: true, product });
+  if (loaderVersion !== undefined) {
+    await c.env.DB.prepare('UPDATE products SET loader_version = ? WHERE id = ?').bind(loaderVersion, id).run();
+  }
+  const fresh = loaderVersion !== undefined ? await getProduct(c.env.DB, id) : product;
+  return c.json({ ok: true, product: fresh ?? product });
+});
+
+app.post('/api/admin/coupons', async (c) => {
+  const body = await readJson<{
+    code?: unknown;
+    percentOff?: unknown;
+    amountOffCents?: unknown;
+    maxUses?: unknown;
+    expiresAt?: unknown;
+    note?: unknown;
+  }>(c);
+  if (!body) return fail(400, 'Invalid request.');
+  const percentOff = Number(body.percentOff);
+  const amountOffCents = Number(body.amountOffCents);
+  const maxUses = Number(body.maxUses);
+  try {
+    const coupon = await createCoupon(c.env.DB, {
+      code: typeof body.code === 'string' ? body.code : undefined,
+      percentOff: Number.isFinite(percentOff) && percentOff > 0 ? percentOff : null,
+      amountOffCents: Number.isFinite(amountOffCents) && amountOffCents > 0 ? amountOffCents : null,
+      maxUses: Number.isFinite(maxUses) && maxUses > 0 ? maxUses : null,
+      expiresAt: typeof body.expiresAt === 'string' && body.expiresAt.trim() ? body.expiresAt.trim() : null,
+      note: typeof body.note === 'string' ? body.note : null,
+    });
+    return c.json({ ok: true, coupon });
+  } catch (error) {
+    return fail(400, error instanceof Error ? error.message : 'Could not create the coupon.');
+  }
+});
+
+app.patch('/api/admin/coupons/:id', async (c) => {
+  const id = Number(c.req.param('id'));
+  if (!Number.isInteger(id)) return fail(400, 'Invalid coupon.');
+  const body = await readJson<{ active?: unknown }>(c);
+  if (!body || typeof body.active !== 'boolean') return fail(400, 'Choose active or inactive.');
+  const coupon = await setCouponActive(c.env.DB, id, body.active);
+  if (!coupon) return fail(404, 'Coupon not found.');
+  return c.json({ ok: true, coupon });
+});
+
+app.delete('/api/admin/coupons/:id', async (c) => {
+  const id = Number(c.req.param('id'));
+  if (!Number.isInteger(id)) return fail(400, 'Invalid coupon.');
+  const deleted = await deleteCoupon(c.env.DB, id);
+  if (!deleted) return fail(404, 'Coupon not found.');
+  return c.json({ ok: true });
+});
+
+app.patch('/api/admin/reviews/:id', async (c) => {
+  const id = Number(c.req.param('id'));
+  if (!Number.isInteger(id)) return fail(400, 'Invalid review.');
+  const body = await readJson<{ hidden?: unknown }>(c);
+  if (!body || typeof body.hidden !== 'boolean') return fail(400, 'Choose hidden or visible.');
+  const review = await setReviewHidden(c.env.DB, id, body.hidden);
+  if (!review) return fail(404, 'Review not found.');
+  return c.json({ ok: true, review });
 });
 
 app.all('*', (c) => {

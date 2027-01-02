@@ -22,15 +22,17 @@ import {
   formatPrice,
   postJson,
   statusLabel,
+  type AdminCoupon,
   type AdminData,
   type AdminIntegrations,
   type AdminOrder,
+  type AdminReview,
   type Product,
   type TicketDetail,
   type TicketMessage,
 } from '../lib';
 
-type Tab = 'overview' | 'orders' | 'keys' | 'support' | 'guard' | 'catalog';
+type Tab = 'overview' | 'orders' | 'keys' | 'support' | 'guard' | 'growth' | 'catalog';
 type AuthState = 'checking' | 'login' | 'authed';
 type TicketFilter = 'all' | 'open' | 'in_progress' | 'closed';
 
@@ -219,6 +221,285 @@ function SetupPanel({ integrations }: { integrations: AdminIntegrations }) {
   );
 }
 
+type ProductEdit = { downloadUrl: string; fulfillmentNote: string; loaderVersion: string };
+
+function GrowthTab({
+  coupons,
+  reviews,
+  onRefresh,
+  onSessionLost,
+}: {
+  coupons: AdminCoupon[];
+  reviews: AdminReview[];
+  onRefresh: () => Promise<void> | void;
+  onSessionLost: () => void;
+}) {
+  const [code, setCode] = useState('');
+  const [mode, setMode] = useState<'percent' | 'amount'>('percent');
+  const [value, setValue] = useState('');
+  const [maxUses, setMaxUses] = useState('');
+  const [expiresDays, setExpiresDays] = useState('');
+  const [note, setNote] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [message, setMessage] = useState('');
+  const [error, setError] = useState('');
+
+  function handleFailure(err: unknown) {
+    if (err instanceof ApiError && err.status === 401) {
+      onSessionLost();
+      return;
+    }
+    setError(err instanceof Error ? err.message : 'Something went wrong.');
+  }
+
+  async function createCoupon(event: FormEvent) {
+    event.preventDefault();
+    if (busy) return;
+    setMessage('');
+    setError('');
+    const amount = Number(value);
+    if (!Number.isFinite(amount) || amount <= 0) {
+      setError(mode === 'percent' ? 'Enter a percent from 1 to 95.' : 'Enter a dollar amount like 5 or 4.99.');
+      return;
+    }
+    setBusy(true);
+    try {
+      const days = Number(expiresDays);
+      const uses = Number(maxUses);
+      await postJson('/api/admin/coupons', {
+        code: code.trim() || undefined,
+        ...(mode === 'percent' ? { percentOff: Math.round(amount) } : { amountOffCents: Math.round(amount * 100) }),
+        maxUses: Number.isFinite(uses) && uses > 0 ? Math.round(uses) : undefined,
+        expiresAt: Number.isFinite(days) && days > 0 ? new Date(Date.now() + days * 86400000).toISOString() : undefined,
+        note: note.trim() || undefined,
+      });
+      setCode('');
+      setValue('');
+      setMaxUses('');
+      setExpiresDays('');
+      setNote('');
+      setMessage('Coupon created.');
+      await onRefresh();
+    } catch (err) {
+      handleFailure(err);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function toggleCoupon(coupon: AdminCoupon) {
+    try {
+      await api(`/api/admin/coupons/${coupon.id}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ active: !coupon.active }),
+      });
+      await onRefresh();
+    } catch (err) {
+      handleFailure(err);
+    }
+  }
+
+  async function removeCoupon(coupon: AdminCoupon) {
+    if (!window.confirm(`Delete coupon ${coupon.code}? This cannot be undone.`)) return;
+    try {
+      await api(`/api/admin/coupons/${coupon.id}`, { method: 'DELETE' });
+      await onRefresh();
+    } catch (err) {
+      handleFailure(err);
+    }
+  }
+
+  async function toggleReview(review: AdminReview) {
+    try {
+      await api(`/api/admin/reviews/${review.id}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ hidden: !review.hidden }),
+      });
+      await onRefresh();
+    } catch (err) {
+      handleFailure(err);
+    }
+  }
+
+  return (
+    <div className="admin-tab-body">
+      <div className="admin-heading">
+        <div>
+          <h1>Growth</h1>
+          <p>Coupons, referral rewards, and verified buyer reviews.</p>
+        </div>
+      </div>
+      {(message || error) && (
+        <div className={`notice ${error ? 'notice-warn' : 'notice-good'}`} role="status">
+          <span>{error || message}</span>
+        </div>
+      )}
+
+      <section className="admin-panel">
+        <div className="admin-panel-head">
+          <div>
+            <h2>Coupons</h2>
+            <p>Create discount codes for sales, friends, or win-backs. Referrals create GIFT codes automatically.</p>
+          </div>
+        </div>
+        <form className="growth-form" onSubmit={createCoupon}>
+          <label className="field">
+            <span>Code <em>optional — auto if empty</em></span>
+            <input
+              type="text"
+              placeholder="SAVE-10"
+              value={code}
+              onChange={(event) => setCode(event.target.value.toUpperCase())}
+              disabled={busy}
+            />
+          </label>
+          <label className="field">
+            <span>Discount type</span>
+            <select value={mode} onChange={(event) => setMode(event.target.value as 'percent' | 'amount')} disabled={busy}>
+              <option value="percent">Percent off</option>
+              <option value="amount">Dollar amount off</option>
+            </select>
+          </label>
+          <label className="field">
+            <span>{mode === 'percent' ? 'Percent (1-95)' : 'Amount in dollars'}</span>
+            <input
+              type="number"
+              min="0"
+              step={mode === 'percent' ? '1' : '0.01'}
+              placeholder={mode === 'percent' ? '15' : '5.00'}
+              value={value}
+              onChange={(event) => setValue(event.target.value)}
+              disabled={busy}
+            />
+          </label>
+          <label className="field">
+            <span>Max uses <em>optional</em></span>
+            <input
+              type="number"
+              min="1"
+              step="1"
+              placeholder="Unlimited"
+              value={maxUses}
+              onChange={(event) => setMaxUses(event.target.value)}
+              disabled={busy}
+            />
+          </label>
+          <label className="field">
+            <span>Expires in days <em>optional</em></span>
+            <input
+              type="number"
+              min="1"
+              step="1"
+              placeholder="Never"
+              value={expiresDays}
+              onChange={(event) => setExpiresDays(event.target.value)}
+              disabled={busy}
+            />
+          </label>
+          <label className="field growth-note-field">
+            <span>Note <em>optional</em></span>
+            <input
+              type="text"
+              placeholder="For example: Discord promo"
+              value={note}
+              onChange={(event) => setNote(event.target.value)}
+              maxLength={200}
+              disabled={busy}
+            />
+          </label>
+          <div className="growth-form-actions">
+            <button type="submit" className="btn btn-primary btn-small" disabled={busy}>
+              {busy ? 'Creating…' : 'Create coupon'}
+            </button>
+          </div>
+        </form>
+        {coupons.length === 0 ? (
+          <div className="admin-empty">No coupons yet. Create one above or share a referral code.</div>
+        ) : (
+          <div className="table-wrap">
+            <table className="admin-table">
+              <thead>
+                <tr>
+                  <th>Code</th>
+                  <th>Discount</th>
+                  <th>Uses</th>
+                  <th>Expires</th>
+                  <th>Note</th>
+                  <th>Status</th>
+                  <th></th>
+                </tr>
+              </thead>
+              <tbody>
+                {coupons.map((coupon) => (
+                  <tr key={coupon.id}>
+                    <td><span className="mono">{coupon.code}</span></td>
+                    <td>
+                      {coupon.percent_off
+                        ? `${coupon.percent_off}% off`
+                        : `${formatMoney(coupon.amount_off_cents ?? 0, 'USD')} off`}
+                    </td>
+                    <td>
+                      {coupon.uses} / {coupon.max_uses ?? '∞'}
+                    </td>
+                    <td className="nowrap">{coupon.expires_at ? formatDate(coupon.expires_at, false) : 'Never'}</td>
+                    <td>{coupon.note ?? '—'}</td>
+                    <td>
+                      <span className={`badge ${coupon.active ? 'badge-paid' : 'badge-canceled'}`}>
+                        {coupon.active ? 'Active' : 'Off'}
+                      </span>
+                    </td>
+                    <td className="nowrap">
+                      <button type="button" className="text-btn" onClick={() => void toggleCoupon(coupon)}>
+                        {coupon.active ? 'Turn off' : 'Turn on'}
+                      </button>{' '}
+                      <button type="button" className="text-btn" onClick={() => void removeCoupon(coupon)}>
+                        Delete
+                      </button>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </section>
+
+      <section className="admin-panel">
+        <div className="admin-panel-head">
+          <div>
+            <h2>Verified reviews</h2>
+            <p>Only paid buyers can post. Hide a review to remove it from the storefront instantly.</p>
+          </div>
+        </div>
+        {reviews.length === 0 ? (
+          <div className="admin-empty">No reviews yet. Buyers can review from their private order page.</div>
+        ) : (
+          <div className="growth-review-list">
+            {reviews.map((review) => (
+              <article className="growth-review" key={review.id}>
+                <div className="growth-review-head">
+                  <strong>
+                    {'★'.repeat(Math.max(0, Math.min(5, review.rating)))}
+                    {'☆'.repeat(Math.max(0, 5 - Math.min(5, review.rating)))} · {review.product_name}
+                  </strong>
+                  <span className="muted small">
+                    {review.author_name} · {review.order_ref ?? `#${review.order_id}`} · {formatDate(review.created_at, false)}
+                    {review.hidden ? ' · HIDDEN' : ''}
+                  </span>
+                </div>
+                <p>{review.body}</p>
+                <button type="button" className="btn btn-outline btn-small" onClick={() => void toggleReview(review)}>
+                  {review.hidden ? 'Show review' : 'Hide review'}
+                </button>
+              </article>
+            ))}
+          </div>
+        )}
+      </section>
+    </div>
+  );
+}
+
 function CatalogTab({
   products,
   edits,
@@ -228,10 +509,10 @@ function CatalogTab({
   onSave,
 }: {
   products: Product[];
-  edits: Record<number, { downloadUrl: string; fulfillmentNote: string }>;
+  edits: Record<number, ProductEdit>;
   savingId: number | null;
   notices: Record<number, string>;
-  onChange: (id: number, field: 'downloadUrl' | 'fulfillmentNote', value: string) => void;
+  onChange: (id: number, field: keyof ProductEdit, value: string) => void;
   onSave: (id: number) => void;
 }) {
   return (
@@ -247,6 +528,7 @@ function CatalogTab({
           const edit = edits[product.id] ?? {
             downloadUrl: product.download_url ?? '',
             fulfillmentNote: product.fulfillment_note ?? '',
+            loaderVersion: product.loader_version ?? '',
           };
           return (
             <section className="admin-panel catalog-card" key={product.id}>
@@ -290,6 +572,17 @@ function CatalogTab({
                   onChange={(event) => onChange(product.id, 'fulfillmentNote', event.target.value)}
                   maxLength={500}
                 />
+              </label>
+              <label className="field">
+                <span>Loader version <em>optional</em></span>
+                <input
+                  type="text"
+                  placeholder="1.0.0"
+                  value={edit.loaderVersion}
+                  onChange={(event) => onChange(product.id, 'loaderVersion', event.target.value)}
+                  maxLength={40}
+                />
+                <small>Shown on the order page, guides page, and to the loader version check.</small>
               </label>
               <div className="catalog-actions">
                 <button
@@ -335,9 +628,7 @@ export default function AdminPage() {
   const [replyNotice, setReplyNotice] = useState('');
   const [statusBusy, setStatusBusy] = useState(false);
 
-  const [productEdits, setProductEdits] = useState<
-    Record<number, { downloadUrl: string; fulfillmentNote: string }>
-  >({});
+  const [productEdits, setProductEdits] = useState<Record<number, ProductEdit>>({});
   const [savingProductId, setSavingProductId] = useState<number | null>(null);
   const [productNotices, setProductNotices] = useState<Record<number, string>>({});
 
@@ -377,6 +668,7 @@ export default function AdminPage() {
             next[product.id] = {
               downloadUrl: product.download_url ?? '',
               fulfillmentNote: product.fulfillment_note ?? '',
+              loaderVersion: product.loader_version ?? '',
             };
           }
         }
@@ -528,6 +820,7 @@ export default function AdminPage() {
         body: JSON.stringify({
           downloadUrl: edit.downloadUrl,
           fulfillmentNote: edit.fulfillmentNote,
+          loaderVersion: edit.loaderVersion,
         }),
       });
       setData((previous) =>
@@ -545,6 +838,7 @@ export default function AdminPage() {
         [id]: {
           downloadUrl: result.product.download_url ?? '',
           fulfillmentNote: result.product.fulfillment_note ?? '',
+          loaderVersion: result.product.loader_version ?? '',
         },
       }));
       setProductNotices((previous) => ({ ...previous, [id]: 'Saved' }));
@@ -685,6 +979,7 @@ export default function AdminPage() {
               ['keys', `Keys${licenseCount ? ` (${licenseCount})` : ''}`],
               ['support', `Support${openTickets.length ? ` (${openTickets.length})` : ''}`],
               ['guard', 'Server Guard'],
+              ['growth', `Growth${(data?.coupons?.length ?? 0) + (data?.reviews?.length ?? 0) ? ` (${(data?.coupons?.length ?? 0) + (data?.reviews?.length ?? 0)})` : ''}`],
               ['catalog', 'Catalog'],
             ] as Array<[Tab, string]>
           ).map(([value, label]) => (
@@ -1116,6 +1411,13 @@ export default function AdminPage() {
           </div>
         ) : tab === 'guard' ? (
           <GuardTab guard={data.guard} onRefresh={() => loadData(true)} />
+        ) : tab === 'growth' ? (
+          <GrowthTab
+            coupons={data.coupons ?? []}
+            reviews={data.reviews ?? []}
+            onRefresh={() => loadData(true)}
+            onSessionLost={handleSessionLost}
+          />
         ) : (
           <CatalogTab
             products={data.products}
@@ -1128,6 +1430,7 @@ export default function AdminPage() {
                 [id]: {
                   downloadUrl: previous[id]?.downloadUrl ?? '',
                   fulfillmentNote: previous[id]?.fulfillmentNote ?? '',
+                  loaderVersion: previous[id]?.loaderVersion ?? '',
                   [field]: value,
                 },
               }))

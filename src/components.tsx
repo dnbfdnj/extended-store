@@ -143,6 +143,9 @@ export function SiteNav() {
           <Link to="/track" onClick={() => setOpen(false)}>
             Track order
           </Link>
+          <Link to="/guides" onClick={() => setOpen(false)}>
+            Guides
+          </Link>
           <a className="btn btn-primary btn-small nav-cta-mobile" href="/#licenses" onClick={() => setOpen(false)}>
             {theme.navCta} <ArrowUpRight size={16} />
           </a>
@@ -180,12 +183,15 @@ export function SiteFooter() {
           <a href="/#giveaways">Giveaways</a>
           <Link to="/checkout?product=fortnite-external">Checkout</Link>
           <Link to="/track">Track an order</Link>
+          <Link to="/guides">Setup guides</Link>
         </div>
         <div className="footer-col">
           <span className="footer-title">Support</span>
           <Link to="/support">Open a ticket</Link>
           <Link to="/support#discord">Discord commands</Link>
           <Link to="/track">Find my license</Link>
+          <Link to="/terms">Terms of service</Link>
+          <Link to="/refunds">Refund policy</Link>
         </div>
         <div className="footer-col">
           <span className="footer-title">Owner</span>

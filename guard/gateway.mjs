@@ -3,8 +3,10 @@
  * Extended Server Guard — live Discord Gateway listener.
  *
  * The store, ticket system, slash commands and verification pages already run on
- * the hosted site. This small process only listens for server events so anti-nuke
- * reactions happen in seconds instead of on a manual scan.
+ * the hosted site. This small process listens for server events so anti-nuke
+ * reactions happen in seconds instead of on a manual scan. It also runs hourly
+ * store maintenance (expiry reminders, win-back coupons, Customer role cleanup,
+ * raid restore) through the site.
  *
  * Required environment variables:
  *   DISCORD_BOT_TOKEN   Bot token from the Discord Developer Portal
@@ -80,6 +82,16 @@ let gameUpdateRunning = false;
 let giveawayTimer = null;
 let giveawayStarted = false;
 let giveawayRunning = false;
+let maintenanceTimer = null;
+let maintenanceStarted = false;
+let maintenanceRunning = false;
+const MAINTENANCE_INTERVAL_MS = 60 * 60 * 1000;
+const maintenanceState = {
+  intervalMs: MAINTENANCE_INTERVAL_MS,
+  lastCheckAt: null,
+  lastResult: null,
+  lastError: null,
+};
 const giveawayState = {
   lastCheckAt: null,
   lastDrawn: null,
@@ -209,6 +221,7 @@ function handleDispatch(event) {
     if (botUser?.id) void sendHeartbeat();
     startGameUpdates();
     startGiveaways();
+    startMaintenance();
     // Announce each guild so the site learns its owner and name.
     for (const guild of d?.guilds ?? []) {
       void postGuard({
@@ -262,6 +275,21 @@ function handleDispatch(event) {
           id: d.user.id,
           username: d.user.username ?? 'member',
           avatar: d.user.avatar ?? null,
+          bot: Boolean(d.user.bot),
+        },
+      });
+    }
+    return;
+  }
+
+  if (t === 'GUILD_MEMBER_REMOVE' && membersIntent) {
+    if (d?.guild_id && d?.user?.id) {
+      void postGuard({
+        type: 'member_leave',
+        guildId: d.guild_id,
+        user: {
+          id: d.user.id,
+          username: d.user.username ?? 'member',
           bot: Boolean(d.user.bot),
         },
       });
@@ -453,6 +481,60 @@ function startGiveaways() {
   }, 20_000);
 }
 
+async function checkMaintenance() {
+  if (maintenanceRunning || stopping) return;
+  maintenanceRunning = true;
+  try {
+    const response = await fetch(`${guardUrl}/api/internal/maintenance`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${guardToken}`, 'Content-Type': 'application/json' },
+      body: '{}',
+      signal: AbortSignal.timeout(25_000),
+    });
+    maintenanceState.lastCheckAt = new Date().toISOString();
+    if (!response.ok) {
+      const text = await response.text().catch(() => '');
+      maintenanceState.lastError = `HTTP ${response.status}: ${text.slice(0, 160)}`;
+      return;
+    }
+    const data = await response.json().catch(() => ({}));
+    const summary = data?.summary ?? data;
+    maintenanceState.lastError = null;
+    maintenanceState.lastResult = {
+      reminders: summary?.reminders ?? 0,
+      expired: summary?.expired ?? 0,
+      winbacks: summary?.winbacks ?? 0,
+      rolesRemoved: summary?.rolesRemoved ?? 0,
+      raidRestored: Boolean(summary?.raidRestored),
+    };
+    if (
+      maintenanceState.lastResult.reminders ||
+      maintenanceState.lastResult.expired ||
+      maintenanceState.lastResult.winbacks ||
+      maintenanceState.lastResult.rolesRemoved ||
+      maintenanceState.lastResult.raidRestored
+    ) {
+      log(`[maintenance] ${JSON.stringify(maintenanceState.lastResult)}`);
+    }
+  } catch (error) {
+    maintenanceState.lastCheckAt = new Date().toISOString();
+    maintenanceState.lastError = error instanceof Error ? error.message : String(error);
+  } finally {
+    maintenanceRunning = false;
+  }
+}
+
+function startMaintenance() {
+  if (maintenanceStarted) return;
+  maintenanceStarted = true;
+  log('Store maintenance starts in 45s and runs every 60 min.');
+  maintenanceTimer = setTimeout(async function tick() {
+    await checkMaintenance();
+    if (stopping) return;
+    maintenanceTimer = setTimeout(tick, MAINTENANCE_INTERVAL_MS);
+  }, 45_000);
+}
+
 // The site uses heartbeat freshness (90s) to show "Live guard online".
 setInterval(() => {
   if (socket && socket.readyState === WebSocket.OPEN && botUser) void sendHeartbeat();
@@ -462,6 +544,7 @@ process.on('SIGINT', () => {
   stopping = true;
   if (gameUpdateTimer) clearTimeout(gameUpdateTimer);
   if (giveawayTimer) clearTimeout(giveawayTimer);
+  if (maintenanceTimer) clearTimeout(maintenanceTimer);
   clearHeartbeat();
   try {
     socket?.close(1000, 'shutdown');
@@ -474,6 +557,7 @@ process.on('SIGTERM', () => {
   stopping = true;
   if (gameUpdateTimer) clearTimeout(gameUpdateTimer);
   if (giveawayTimer) clearTimeout(giveawayTimer);
+  if (maintenanceTimer) clearTimeout(maintenanceTimer);
   clearHeartbeat();
   try {
     socket?.close(1000, 'shutdown');
@@ -538,6 +622,7 @@ function startHealthServer() {
       uptimeSeconds: Math.round(process.uptime()),
       gameUpdates: gameUpdatesState,
       giveaways: giveawayState,
+      maintenance: maintenanceState,
     });
     response.writeHead(healthy ? 200 : 503, {
       'Content-Type': 'application/json; charset=utf-8',

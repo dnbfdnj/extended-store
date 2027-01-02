@@ -234,6 +234,93 @@ const SCHEMA = [
     intents INTEGER,
     last_error TEXT
   )`,
+  `CREATE TABLE IF NOT EXISTS reviews (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    order_id INTEGER NOT NULL UNIQUE,
+    product_id INTEGER NOT NULL,
+    product_name TEXT NOT NULL,
+    author_name TEXT NOT NULL,
+    rating INTEGER NOT NULL,
+    body TEXT NOT NULL,
+    hidden INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_reviews_product ON reviews(product_id, hidden, created_at)`,
+  `CREATE TABLE IF NOT EXISTS coupons (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    code TEXT NOT NULL UNIQUE,
+    percent_off INTEGER,
+    amount_off_cents INTEGER,
+    active INTEGER NOT NULL DEFAULT 1,
+    max_uses INTEGER,
+    uses INTEGER NOT NULL DEFAULT 0,
+    expires_at TEXT,
+    note TEXT,
+    created_at TEXT NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS referral_codes (
+    code TEXT PRIMARY KEY,
+    discord_user_id TEXT NOT NULL UNIQUE,
+    discord_username TEXT,
+    uses INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS referral_redemptions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    code TEXT NOT NULL,
+    order_id INTEGER NOT NULL UNIQUE,
+    referrer_id TEXT NOT NULL,
+    reward_coupon TEXT,
+    created_at TEXT NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS renewals (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    renewal_ref TEXT NOT NULL UNIQUE,
+    order_id INTEGER NOT NULL,
+    kind TEXT NOT NULL DEFAULT 'renew',
+    plan_slug TEXT NOT NULL,
+    plan_label TEXT NOT NULL,
+    days INTEGER NOT NULL,
+    amount_cents INTEGER NOT NULL,
+    currency TEXT NOT NULL DEFAULT 'USD',
+    status TEXT NOT NULL DEFAULT 'pending',
+    provider_session_id TEXT,
+    created_at TEXT NOT NULL,
+    paid_at TEXT
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_renewals_order ON renewals(order_id)`,
+  `CREATE INDEX IF NOT EXISTS idx_renewals_session ON renewals(provider_session_id)`,
+  `CREATE TABLE IF NOT EXISTS loader_heartbeats (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    license_key TEXT NOT NULL,
+    product_slug TEXT NOT NULL,
+    hwid TEXT NOT NULL,
+    version TEXT,
+    state TEXT NOT NULL,
+    error_code TEXT,
+    message TEXT,
+    created_at TEXT NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_loader_heartbeats_product ON loader_heartbeats(product_slug, created_at)`,
+  `CREATE INDEX IF NOT EXISTS idx_loader_heartbeats_created ON loader_heartbeats(created_at)`,
+  `CREATE TABLE IF NOT EXISTS license_notifications (
+    order_id INTEGER NOT NULL,
+    kind TEXT NOT NULL,
+    sent_at TEXT NOT NULL,
+    PRIMARY KEY (order_id, kind)
+  )`,
+  `CREATE TABLE IF NOT EXISTS oauth_states (
+    state TEXT PRIMARY KEY,
+    code_verifier TEXT NOT NULL,
+    order_id INTEGER,
+    created_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS runtime_state (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  )`,
   `CREATE TABLE IF NOT EXISTS schema_migrations (
     id TEXT PRIMARY KEY,
     applied_at TEXT NOT NULL
@@ -404,7 +491,9 @@ async function initSchema(db: D1Database): Promise<void> {
   await db.batch(SCHEMA.map((statement) => db.prepare(statement)));
   await ensureProductPriceColumn(db);
   await ensureOrderLicenseColumns(db);
+  await ensureStoreFeatureColumns(db);
   await migrateOrderLicenses(db);
+  await seedAllAccessBundle(db);
 
   // Carry databases created before the rebrand over to the Extended name.
   await db.batch([
@@ -662,6 +751,105 @@ async function ensureOrderLicenseColumns(db: D1Database): Promise<void> {
   }
 }
 
+async function ensureStoreFeatureColumns(db: D1Database): Promise<void> {
+  const productInfo = await db.prepare('PRAGMA table_info(products)').all<{ name?: string }>();
+  const productColumns = new Set((productInfo.results ?? []).map((column) => String(column.name ?? '')));
+  for (const [name, definition] of [
+    ['bundle', 'INTEGER NOT NULL DEFAULT 0'],
+    ['loader_version', 'TEXT'],
+  ] as Array<[string, string]>) {
+    if (productColumns.has(name)) continue;
+    try {
+      await db.prepare(`ALTER TABLE products ADD COLUMN ${name} ${definition}`).run();
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      if (!/duplicate column/i.test(message)) throw error;
+    }
+  }
+
+  const orderInfo = await db.prepare('PRAGMA table_info(orders)').all<{ name?: string }>();
+  const orderColumns = new Set((orderInfo.results ?? []).map((column) => String(column.name ?? '')));
+  for (const [name, definition] of [
+    ['discount_cents', 'INTEGER NOT NULL DEFAULT 0'],
+    ['coupon_code', 'TEXT'],
+    ['referral_code', 'TEXT'],
+    ['license_hwid_reset_at', 'TEXT'],
+    ['discord_role_granted', 'INTEGER NOT NULL DEFAULT 0'],
+  ] as Array<[string, string]>) {
+    if (orderColumns.has(name)) continue;
+    try {
+      await db.prepare(`ALTER TABLE orders ADD COLUMN ${name} ${definition}`).run();
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      if (!/duplicate column/i.test(message)) throw error;
+    }
+  }
+
+  const ticketInfo = await db.prepare('PRAGMA table_info(tickets)').all<{ name?: string }>();
+  if (!(ticketInfo.results ?? []).some((column) => column.name === 'thread_id')) {
+    try {
+      await db.prepare('ALTER TABLE tickets ADD COLUMN thread_id TEXT').run();
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      if (!/duplicate column/i.test(message)) throw error;
+    }
+  }
+}
+
+async function seedAllAccessBundle(db: D1Database): Promise<void> {
+  const marker = await db
+    .prepare(`INSERT OR IGNORE INTO schema_migrations (id, applied_at) VALUES ('20270102_all_access_bundle', ?)`)
+    .bind(nowIso())
+    .run();
+  if (Number(marker.meta.changes ?? 0) !== 1) return;
+  const now = nowIso();
+  const features = [
+    'All four tools: Fortnite, Rust and Minecraft External plus Roblox Loader',
+    'One license key works for any of the four games',
+    'Aimbot, ESP and helper features in every game',
+    'Fresh builds after game patches',
+    'Setup guide and Discord support',
+    'One key, one PC lock, simple renewals',
+  ];
+  await db
+    .prepare(
+      `INSERT OR IGNORE INTO products
+        (slug, name, tier_label, tagline, description, price_cents, compare_at_price_cents, currency,
+         duration_label, features, badge, accent, fulfillment_note, active, sort_order, bundle, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, 1, ?)`,
+    )
+    .bind(
+      'all-access-pass',
+      'All-Access Pass',
+      'Bundle',
+      'Every Extended tool in one key. Save more, switch games anytime.',
+      'The All-Access Pass unlocks the Fortnite, Rust and Minecraft external tools plus the Roblox Loader with one license key. Pick a short pass or lifetime and use the same key on whichever game you play.',
+      1799,
+      2597,
+      'USD',
+      '1 week to lifetime',
+      JSON.stringify(features),
+      'ALL GAMES',
+      '#f5b942',
+      'Your key works on all four games. Download each loader from your order page or #guides.',
+      5,
+      now,
+    )
+    .run();
+  const row = await db
+    .prepare('SELECT id FROM products WHERE slug = ?')
+    .bind('all-access-pass')
+    .first<{ id: number }>();
+  if (!row) return;
+  const plans: SeedPlan[] = [
+    { slug: '1-week', label: '1 Week', duration_label: '1 week', price_cents: 1799, compare_at_price_cents: 2597, badge: null },
+    { slug: '2-week', label: '2 Weeks', duration_label: '2 weeks', price_cents: 2499, compare_at_price_cents: 3797, badge: null },
+    { slug: 'monthly', label: 'Monthly', duration_label: 'month', price_cents: 3499, compare_at_price_cents: 4897, badge: 'POPULAR' },
+    { slug: 'lifetime', label: 'Lifetime', duration_label: 'lifetime', price_cents: 9999, compare_at_price_cents: 11997, badge: 'BEST VALUE' },
+  ];
+  await db.batch(plans.map((plan, index) => upsertPlanStatement(db, row.id, plan, 'USD', index + 1, now)));
+}
+
 async function migrateOrderLicenses(db: D1Database): Promise<void> {
   const marker = await db
     .prepare(`INSERT OR IGNORE INTO schema_migrations (id, applied_at) VALUES ('20270101_license_system', ?)`)
@@ -795,7 +983,7 @@ export function timingSafeEqual(a: string, b: string): boolean {
   return diff === 0;
 }
 
-async function uniqueCode(
+export async function uniqueCode(
   db: D1Database,
   table: 'orders' | 'tickets',
   column: 'order_ref' | 'ticket_ref' | 'link_code' | 'license_key',
@@ -846,6 +1034,8 @@ function parseProduct(row: Record<string, unknown> | null): Product | null {
     accent: row.accent ? String(row.accent) : null,
     download_url: row.download_url ? String(row.download_url) : null,
     fulfillment_note: row.fulfillment_note ? String(row.fulfillment_note) : null,
+    bundle: Number(row.bundle ?? 0),
+    loader_version: row.loader_version ? String(row.loader_version) : null,
     active: Number(row.active ?? 1),
     sort_order: Number(row.sort_order ?? 0),
     plans: [],
@@ -936,6 +1126,14 @@ export async function createOrder(
   plan: ProductPlan,
   email: string,
   provider: string,
+  extras: {
+    amountCents?: number;
+    discountCents?: number;
+    couponCode?: string | null;
+    referralCode?: string | null;
+    discordUserId?: string | null;
+    discordUsername?: string | null;
+  } = {},
 ): Promise<OrderRow> {
   const orderRef = await uniqueCode(db, 'orders', 'order_ref', 'EX-', 8);
   const accessToken = randomToken(24);
@@ -944,8 +1142,9 @@ export async function createOrder(
     .prepare(
       `INSERT INTO orders
         (order_ref, access_token, email, product_id, product_name, tier_label,
-         amount_cents, currency, status, provider, license_days, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?)`,
+         amount_cents, currency, status, provider, license_days, discount_cents, coupon_code,
+         referral_code, discord_user_id, discord_username, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?)`,
     )
     .bind(
       orderRef,
@@ -954,10 +1153,15 @@ export async function createOrder(
       product.id,
       product.name,
       `${product.tier_label} · ${plan.label}`,
-      plan.price_cents,
+      extras.amountCents ?? plan.price_cents,
       plan.currency || product.currency,
       provider,
       licenseDaysForPlan(plan),
+      extras.discountCents ?? 0,
+      extras.couponCode ?? null,
+      extras.referralCode ?? null,
+      extras.discordUserId ?? null,
+      extras.discordUsername ?? null,
       createdAt,
     )
     .run();
@@ -976,7 +1180,7 @@ export async function cancelOrder(db: D1Database, orderId: number): Promise<void
 }
 
 const ORDER_JOIN = `SELECT o.*, p.download_url AS download_url, p.fulfillment_note AS fulfillment_note,
-    p.slug AS product_slug
+    p.slug AS product_slug, p.bundle AS product_bundle, p.loader_version AS loader_version
   FROM orders o LEFT JOIN products p ON p.id = o.product_id`;
 
 export async function getOrderByRef(db: D1Database, ref: string): Promise<OrderWithProduct | null> {
@@ -1212,6 +1416,18 @@ export async function saveTicketDiscordMessage(
   await db
     .prepare('UPDATE tickets SET discord_channel_id = ?, discord_message_id = ? WHERE id = ?')
     .bind(channelId, messageId, ticketId)
+    .run();
+}
+
+export async function saveTicketThread(
+  db: D1Database,
+  ticketId: number,
+  threadId: string,
+  messageId: string,
+): Promise<void> {
+  await db
+    .prepare('UPDATE tickets SET thread_id = ?, discord_channel_id = ?, discord_message_id = ? WHERE id = ?')
+    .bind(threadId, threadId, messageId, ticketId)
     .run();
 }
 

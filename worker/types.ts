@@ -12,11 +12,13 @@ export interface Env {
   DEMO_CHECKOUT?: string;
 
   DISCORD_APPLICATION_ID?: string;
+  DISCORD_CLIENT_SECRET?: string;
   DISCORD_PUBLIC_KEY?: string;
   DISCORD_BOT_TOKEN?: string;
   DISCORD_SUPPORT_CHANNEL_ID?: string;
   DISCORD_ORDERS_CHANNEL_ID?: string;
   DISCORD_STAFF_ROLE_ID?: string;
+  DISCORD_CUSTOMER_ROLE_ID?: string;
   DISCORD_GUILD_ID?: string;
   DISCORD_INVITE_URL?: string;
   DISCORD_API_BASE?: string;
@@ -53,6 +55,8 @@ export interface Product {
   accent: string | null;
   download_url: string | null;
   fulfillment_note: string | null;
+  bundle: number;
+  loader_version: string | null;
   active: number;
   sort_order: number;
   plans: ProductPlan[];
@@ -82,6 +86,11 @@ export interface OrderRow {
   link_code: string | null;
   discord_user_id: string | null;
   discord_username: string | null;
+  discount_cents: number;
+  coupon_code: string | null;
+  referral_code: string | null;
+  license_hwid_reset_at: string | null;
+  discord_role_granted: number;
   created_at: string;
   paid_at: string | null;
 }
@@ -90,6 +99,8 @@ export interface OrderWithProduct extends OrderRow {
   download_url: string | null;
   fulfillment_note: string | null;
   product_slug: string | null;
+  product_bundle: number | null;
+  loader_version: string | null;
 }
 
 export interface TicketRow {
@@ -107,8 +118,59 @@ export interface TicketRow {
   assigned_to: string | null;
   discord_channel_id: string | null;
   discord_message_id: string | null;
+  thread_id: string | null;
   created_at: string;
   updated_at: string;
+}
+
+export interface ReviewRow {
+  id: number;
+  order_id: number;
+  product_id: number;
+  product_name: string;
+  product_slug: string | null;
+  author_name: string;
+  rating: number;
+  body: string;
+  hidden: number;
+  created_at: string;
+}
+
+export interface CouponRow {
+  id: number;
+  code: string;
+  percent_off: number | null;
+  amount_off_cents: number | null;
+  active: number;
+  max_uses: number | null;
+  uses: number;
+  expires_at: string | null;
+  note: string | null;
+  created_at: string;
+}
+
+export interface RenewalRow {
+  id: number;
+  renewal_ref: string;
+  order_id: number;
+  kind: 'renew' | 'upgrade';
+  plan_slug: string;
+  plan_label: string;
+  days: number;
+  amount_cents: number;
+  currency: string;
+  status: 'pending' | 'paid' | 'canceled';
+  provider_session_id: string | null;
+  created_at: string;
+  paid_at: string | null;
+}
+
+export interface ReferralCodeRow {
+  code: string;
+  discord_user_id: string;
+  discord_username: string | null;
+  uses: number;
+  created_at: string;
 }
 
 export interface TicketMessage {

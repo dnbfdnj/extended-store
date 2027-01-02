@@ -1,5 +1,6 @@
 import { getOrderByLicenseKey, randomToken, truncateText } from './db';
-import type { OrderRow, OrderWithProduct } from './types';
+import { processLoaderAlert, recordLoaderHeartbeat } from './store';
+import type { Env, OrderRow, OrderWithProduct } from './types';
 
 // License key system: one key per paid order, locked to one device on first login.
 // Sessions are short-lived bearer tokens stored only as SHA-256 hashes.
@@ -48,6 +49,14 @@ export function normalizeHwid(raw: unknown): string {
 
 export function normalizeProduct(raw: unknown): string {
   return typeof raw === 'string' ? raw.trim().toLowerCase() : '';
+}
+
+const GAME_SLUGS = new Set(['fortnite-external', 'rust-external', 'minecraft-external', 'roblox-loader']);
+
+// The All-Access Pass (bundle) key works for any of the four game loaders.
+function productAllowed(order: Pick<OrderWithProduct, 'product_slug' | 'product_bundle'>, productSlug: string): boolean {
+  if (order.product_slug === productSlug) return true;
+  return Boolean(order.product_bundle) || order.product_slug === 'all-access-pass' ? GAME_SLUGS.has(productSlug) : false;
 }
 
 function licenseState(
@@ -186,7 +195,7 @@ export async function licenseLogin(
       body: failBody('product_required', 'Missing or invalid product. Send the product slug from the key (for example fortnite-external).'),
     };
   }
-  if (!order.product_slug || order.product_slug !== productSlug) {
+  if (!order.product_slug || !productAllowed(order, productSlug)) {
     return {
       status: 403,
       body: failBody('product_mismatch', 'This license key is for a different product.'),
@@ -346,6 +355,69 @@ export async function licenseCheck(
       hwid: session.hwid,
     },
   };
+}
+
+const HEARTBEAT_STATES = new Set(['ok', 'error', 'inject_failed', 'game_crashed']);
+
+// Loader heartbeat: records that a valid key started or failed, shows online
+// loaders on the store, and alerts staff when many loaders report errors.
+export async function licenseHeartbeat(
+  env: Env,
+  input: {
+    key?: unknown;
+    hwid?: unknown;
+    product?: unknown;
+    version?: unknown;
+    state?: unknown;
+    errorCode?: unknown;
+    message?: unknown;
+  },
+): Promise<LicenseResult> {
+  const db = env.DB;
+  const now = Date.now();
+  const key = normalizeLicenseKey(input.key);
+  const hwid = normalizeHwid(input.hwid);
+  const productSlug = normalizeProduct(input.product);
+  if (!KEY_RE.test(key)) return { status: 401, body: failBody('invalid_key', 'Invalid license key.') };
+  if (!HWID_RE.test(hwid)) {
+    return { status: 400, body: failBody('hwid_required', 'Missing or invalid device ID (hwid).') };
+  }
+  if (!PRODUCT_RE.test(productSlug)) {
+    return { status: 400, body: failBody('product_required', 'Missing or invalid product.') };
+  }
+  const order = await getOrderByLicenseKey(db, key);
+  if (!order || order.status !== 'paid' || !order.license_key) {
+    return { status: 401, body: failBody('invalid_key', 'Invalid license key.') };
+  }
+  if (!productAllowed(order, productSlug)) {
+    return { status: 403, body: failBody('product_mismatch', 'This license key is for a different product.') };
+  }
+  const state = licenseState(order, now);
+  if (state === 'revoked') return { status: 403, body: failBody('revoked', 'This license key was revoked.') };
+  if (state === 'expired') return { status: 403, body: failBody('expired', 'This license key has expired.') };
+  if (!order.license_hwid) {
+    return { status: 409, body: failBody('login_required', 'Log in once before sending a heartbeat.') };
+  }
+  if (order.license_hwid !== hwid) {
+    return { status: 409, body: failBody('device_locked', 'This key is locked to another device.') };
+  }
+  const rawState = typeof input.state === 'string' ? input.state.trim().toLowerCase() : 'ok';
+  const beatState = HEARTBEAT_STATES.has(rawState) ? rawState : 'error';
+  await recordLoaderHeartbeat(db, {
+    licenseKey: key,
+    productSlug,
+    hwid,
+    version: typeof input.version === 'string' ? input.version.trim() : null,
+    state: beatState,
+    errorCode: typeof input.errorCode === 'string' ? input.errorCode.trim() : null,
+    message: typeof input.message === 'string' ? input.message.trim() : null,
+  });
+  if (beatState !== 'ok') {
+    await processLoaderAlert(env, productSlug).catch((error) =>
+      console.error('Loader alert failed:', error instanceof Error ? error.message : 'unknown error'),
+    );
+  }
+  return { status: 200, body: { success: true, ok: true } };
 }
 
 export async function licenseLogout(

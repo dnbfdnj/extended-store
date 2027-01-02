@@ -1,5 +1,6 @@
 import { discordApi } from './discord-api';
 import { nowIso, truncateText } from './db';
+import { getRuntimeState, setRuntimeState } from './store';
 import type {
   Env,
   GuardEventRow,
@@ -1367,6 +1368,114 @@ export async function handleGuardGatewayEvent(
     if (!isDiscordId(userId)) throw new Error('A valid member id is required.');
     if (body.user?.bot) return { ok: true, ignored: true };
     const settings = await ensureGuildSettings(db, guildId);
+
+    const createdMs = snowflakeTime(userId);
+    const ageDays = createdMs > 0 ? Math.max(0, Math.floor((Date.now() - createdMs) / 86_400_000)) : 0;
+    const minAgeDays = Number(settings.min_account_age_days ?? 0);
+    if (minAgeDays > 0 && ageDays < minAgeDays) {
+      let kicked = false;
+      let kickError: string | null = null;
+      try {
+        await discordApi(env, 'DELETE', `/guilds/${guildId}/members/${userId}`);
+        kicked = true;
+      } catch (error) {
+        kickError = errorMessage(error);
+      }
+      await logGuardEvent(db, {
+        guildId,
+        executorId: userId,
+        executorName: username,
+        action: 'member_join',
+        target: userId,
+        points: 0,
+        outcome: kicked ? 'join_gate_kicked' : 'join_gate_kick_failed',
+        detail: `Account age ${ageDays}d is below the ${minAgeDays}d minimum.${kickError ? ` ${kickError}` : ''}`,
+      });
+      await postGuildLog(env, guildId, {
+        title: kicked ? '🛡️ Join gate · new account kicked' : '🛡️ Join gate · kick failed',
+        description:
+          `<@${userId}> (@${username}) joined with an account ${ageDays} day${ageDays === 1 ? '' : 's'} old. ` +
+          `The minimum for this server is ${minAgeDays} day${minAgeDays === 1 ? '' : 's'}.` +
+          (kickError ? `\nKick failed: ${kickError}` : ''),
+        color: kicked ? 0xe5484d : 0xf5a623,
+        footer: { text: 'Extended · Guard' },
+        timestamp: nowIso(),
+      });
+      return { ok: true, kicked, welcomeSent: false };
+    }
+
+    // Raid detection: 8 or more joins in 60 seconds raises the verification level.
+    try {
+      const nowMs = Date.now();
+      let times: number[] = [];
+      const rawTimes = await getRuntimeState(db, 'raid_join_times');
+      if (rawTimes) {
+        try {
+          const parsed = JSON.parse(rawTimes);
+          if (Array.isArray(parsed)) {
+            times = parsed.filter((value): value is number => typeof value === 'number' && nowMs - value < 60_000);
+          }
+        } catch {
+          times = [];
+        }
+      }
+      times.push(nowMs);
+      await setRuntimeState(db, 'raid_join_times', JSON.stringify(times.slice(-30)));
+      if (times.length >= 8) {
+        let lock: { guildId?: string; until?: string; prevLevel?: number } | null = null;
+        const rawLock = await getRuntimeState(db, 'raid_lock');
+        if (rawLock) {
+          try {
+            lock = JSON.parse(rawLock) as { guildId?: string; until?: string; prevLevel?: number };
+          } catch {
+            lock = null;
+          }
+        }
+        const active = Boolean(lock?.until && Date.parse(lock.until) > nowMs);
+        if (!active) {
+          let prevLevel = 2;
+          try {
+            const guild = await discordApi<{ verification_level?: number }>(env, 'GET', `/guilds/${guildId}`);
+            if (Number.isInteger(guild?.verification_level)) prevLevel = Number(guild!.verification_level);
+          } catch {
+            // Keep the default restore level.
+          }
+          try {
+            await discordApi(env, 'PATCH', `/guilds/${guildId}`, { verification_level: 4 });
+            const until = new Date(nowMs + 60 * 60 * 1000).toISOString();
+            await setRuntimeState(db, 'raid_lock', JSON.stringify({ guildId, until, prevLevel }));
+            await logGuardEvent(db, {
+              guildId,
+              action: 'raid_lock',
+              outcome: 'enabled',
+              detail: `${times.length} joins in 60s. Verification level ${prevLevel} -> 4 until ${until}.`,
+            });
+            await postGuildLog(env, guildId, {
+              title: '🚨 Raid mode enabled',
+              description: `${times.length} members joined in 60 seconds. Server verification level was raised to the highest setting for 1 hour.`,
+              color: 0xe5484d,
+              fields: [
+                { name: 'Joins (60s)', value: String(times.length), inline: true },
+                { name: 'Until', value: `<t:${Math.floor((nowMs + 3_600_000) / 1000)}:R>`, inline: true },
+              ],
+              footer: { text: 'Extended · Guard' },
+              timestamp: new Date(nowMs).toISOString(),
+            });
+          } catch (error) {
+            console.error('Raid mode failed:', errorMessage(error));
+            await logGuardEvent(db, {
+              guildId,
+              action: 'raid_lock',
+              outcome: 'failed',
+              detail: errorMessage(error),
+            });
+          }
+        }
+      }
+    } catch (error) {
+      console.error('Raid detection failed:', errorMessage(error));
+    }
+
     const previous = await db
       .prepare('SELECT 1 AS hit FROM verifications WHERE guild_id = ? AND discord_user_id = ?')
       .bind(guildId, userId)
@@ -1392,6 +1501,19 @@ export async function handleGuardGatewayEvent(
         outcome: 'welcome_failed',
         detail: errorMessage(error),
       }).catch(() => undefined);
+    }
+
+    try {
+      await postGuildLog(env, guildId, {
+        title: '👋 Member joined',
+        description: `<@${userId}> (@${username}) joined the server.`,
+        color: 0x3fb984,
+        fields: [{ name: 'Account age', value: `${ageDays} day${ageDays === 1 ? '' : 's'}`, inline: true }],
+        footer: { text: 'Extended · Member Log' },
+        timestamp: nowIso(),
+      });
+    } catch {
+      // Join logs never block role setup.
     }
 
     const roleId = previous ? settings.verified_role_id : settings.unverified_role_id;
@@ -1424,6 +1546,32 @@ export async function handleGuardGatewayEvent(
       });
       return { ok: true, roleAssigned: false, welcomeSent };
     }
+  }
+
+  if (type === 'member_leave') {
+    const userId = String(body.user?.id ?? '').trim();
+    const username = String(body.user?.username ?? 'member').slice(0, 80);
+    if (!isDiscordId(userId)) throw new Error('A valid member id is required.');
+    if (body.user?.bot) return { ok: true, ignored: true };
+    await ensureGuildSettings(db, guildId);
+    await logGuardEvent(db, {
+      guildId,
+      executorId: userId,
+      executorName: username,
+      action: 'member_leave',
+      target: userId,
+      points: 0,
+      outcome: 'left',
+      detail: 'Member left the server.',
+    });
+    await postGuildLog(env, guildId, {
+      title: 'Member left',
+      description: `<@${userId}> (@${username}) left the server.`,
+      color: 0x6b6478,
+      footer: { text: 'Extended · Member Log' },
+      timestamp: nowIso(),
+    });
+    return { ok: true };
   }
 
   if (type === 'audit') {

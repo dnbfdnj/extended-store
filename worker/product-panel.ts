@@ -22,6 +22,14 @@ function normalizeChannelName(name: string): string {
   return name.toLowerCase().replace(/[^a-z0-9]/g, '');
 }
 
+function deliveryNote(note: string | null | undefined): string {
+  const text = String(note ?? '').trim();
+  if (!text || /join the discord server, link this order/i.test(text)) {
+    return 'Buy on the store, then press **Connect Discord** on your order page. The bot adds the Customer role and DMs your key and download link. Follow #guides for setup.';
+  }
+  return text;
+}
+
 function money(cents: number, currency = 'USD'): string {
   return new Intl.NumberFormat('en-US', {
     style: 'currency',
@@ -95,11 +103,7 @@ export function buildProductPanelPayload(product: Product, storeUrl: string) {
           },
           {
             name: '📦 Delivery',
-            value: truncateText(
-              product.fulfillment_note ||
-                'Join the Discord server, link this order, then open a ticket to get the build and setup help.',
-              1024,
-            ),
+            value: truncateText(deliveryNote(product.fulfillment_note), 1024),
             inline: false,
           },
         ],

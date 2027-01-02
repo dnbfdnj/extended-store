@@ -13,11 +13,14 @@
 //
 // Each key only works for the product slug it was bought for:
 //   fortnite-external, rust-external, minecraft-external, roblox-loader
+// An All-Access Pass key works for any of those four slugs.
 //
 // Endpoints (your own store, keys come from paid orders):
 //   POST /api/auth/login   { key, hwid, product } -> sessionToken + license info
 //   POST /api/auth/check   { sessionToken, hwid } -> valid + license info
 //   POST /api/auth/logout  { sessionToken }
+//   POST /api/loader/heartbeat  { key, hwid, product, sessionToken, version, state, ... }
+//   GET  /api/loader/version?product=<slug> -> latest loader version + notes
 
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -211,6 +214,101 @@ inline bool jsonBool(const std::string& json, const std::string& key, bool& out)
     return false;
 }
 
+// Percent-encode a query value.
+inline std::string urlEncode(const std::string& value) {
+    static const char* hex = "0123456789ABCDEF";
+    std::string out;
+    for (size_t i = 0; i < value.size(); ++i) {
+        const unsigned char c = static_cast<unsigned char>(value[i]);
+        if (std::isalnum(c) || c == '-' || c == '_' || c == '.' || c == '~') {
+            out += static_cast<char>(c);
+        } else {
+            out += '%';
+            out += hex[(c >> 4) & 0x0F];
+            out += hex[c & 0x0F];
+        }
+    }
+    return out;
+}
+
+// GET a URL and return the response text. statusOut gets the HTTP status.
+// Parses the host and path+query by hand so query strings survive the request.
+inline std::string httpGet(const std::string& url, int& statusOut, std::string& error) {
+    statusOut = 0;
+    const size_t schemeEnd = url.find("://");
+    if (schemeEnd == std::string::npos) {
+        error = "The API URL is not valid.";
+        return std::string();
+    }
+    const std::string scheme = url.substr(0, schemeEnd);
+    const bool secure = (scheme == "https" || scheme == "HTTPS");
+    const size_t hostStart = schemeEnd + 3;
+    const size_t pathStart = url.find('/', hostStart);
+    const std::string host = url.substr(hostStart, (pathStart == std::string::npos ? url.size() : pathStart) - hostStart);
+    const std::string path = pathStart == std::string::npos ? std::string("/") : url.substr(pathStart);
+    if (host.empty()) {
+        error = "The API URL is not valid.";
+        return std::string();
+    }
+    const std::wstring wideHost = widen(host);
+    const std::wstring widePath = widen(path);
+    const INTERNET_PORT port = secure ? INTERNET_DEFAULT_HTTPS_PORT : INTERNET_DEFAULT_HTTP_PORT;
+
+    HINTERNET session = WinHttpOpen(
+        L"ExtendedAuth/1.0", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+    if (!session) {
+        error = "WinHTTP could not start.";
+        return std::string();
+    }
+    WinHttpSetTimeouts(session, 15000, 15000, 15000, 15000);
+
+    HINTERNET connect = WinHttpConnect(session, wideHost.c_str(), port, 0);
+    HINTERNET request = connect
+        ? WinHttpOpenRequest(connect, L"GET", widePath.c_str(), nullptr, WINHTTP_NO_REFERER,
+              WINHTTP_DEFAULT_ACCEPT_TYPES, secure ? WINHTTP_FLAG_SECURE : 0)
+        : nullptr;
+    if (!request) {
+        error = "Could not connect to the license server.";
+        if (connect) WinHttpCloseHandle(connect);
+        WinHttpCloseHandle(session);
+        return std::string();
+    }
+
+    const wchar_t* headers = L"Accept: application/json\r\n";
+    BOOL ok = WinHttpSendRequest(request, headers, static_cast<DWORD>(-1L), WINHTTP_NO_REQUEST_DATA, 0, 0, 0);
+    if (ok) ok = WinHttpReceiveResponse(request, nullptr);
+    if (!ok) {
+        error = "Could not reach the license server (error " + std::to_string(GetLastError()) + ").";
+        WinHttpCloseHandle(request);
+        WinHttpCloseHandle(connect);
+        WinHttpCloseHandle(session);
+        return std::string();
+    }
+
+    DWORD status = 0;
+    DWORD statusSize = sizeof(status);
+    if (!WinHttpQueryHeaders(request, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+            WINHTTP_HEADER_NAME_BY_INDEX, &status, &statusSize, WINHTTP_NO_HEADER_INDEX)) {
+        status = 0;
+    }
+    statusOut = static_cast<int>(status);
+
+    std::string response;
+    for (;;) {
+        DWORD available = 0;
+        if (!WinHttpQueryDataAvailable(request, &available) || available == 0) break;
+        std::vector<char> buffer(available);
+        DWORD read = 0;
+        if (!WinHttpReadData(request, buffer.data(), available, &read) || read == 0) break;
+        response.append(buffer.data(), read);
+    }
+
+    WinHttpCloseHandle(request);
+    WinHttpCloseHandle(connect);
+    WinHttpCloseHandle(session);
+    return response;
+}
+
 inline bool jsonNumber(const std::string& json, const std::string& key, long long& out) {
     size_t i = jsonValueStart(json, key);
     if (i == std::string::npos) return false;
@@ -303,6 +401,7 @@ public:
         detail::jsonString(response, "message", message_);
         detail::jsonString(response, "sessionToken", sessionToken_);
         detail::jsonString(response, "licenseKey", licenseKey_);
+        if (licenseKey_.empty()) licenseKey_ = key;
         detail::jsonString(response, "product", product_);
         detail::jsonString(response, "plan", plan_);
         detail::jsonString(response, "expiresAt", expiresAt_);
@@ -371,6 +470,57 @@ public:
         valid_ = false;
     }
 
+    // Set the loader build version sent in heartbeats and version checks.
+    void setVersion(const std::string& version) {
+        loaderVersion_ = version.empty() ? "1.0.0" : version;
+    }
+
+    // Tell the store the loader is running (or report an error). The heartbeat
+    // only sends after a successful login on this device. Never blocks a check.
+    bool heartbeat(const std::string& state = "ok", const std::string& errorCode = "", const std::string& message = "") {
+        if (licenseKey_.empty() || hwid_.empty() || productSlug_.empty() || sessionToken_.empty()) return false;
+        const std::string body = "{\"key\":\"" + detail::jsonEscape(licenseKey_) + "\",\"hwid\":\"" +
+                                 detail::jsonEscape(hwid_) + "\",\"product\":\"" + detail::jsonEscape(productSlug_) +
+                                 "\",\"sessionToken\":\"" + detail::jsonEscape(sessionToken_) + "\",\"version\":\"" +
+                                 detail::jsonEscape(loaderVersion_) + "\",\"state\":\"" + detail::jsonEscape(state) +
+                                 "\",\"errorCode\":\"" + detail::jsonEscape(errorCode) + "\",\"message\":\"" +
+                                 detail::jsonEscape(message) + "\"}";
+        int status = 0;
+        std::string error;
+        const std::string response = detail::httpPost(apiBase_ + "/api/loader/heartbeat", body, status, error);
+        if (response.empty()) return false;
+        bool success = false;
+        return detail::jsonBool(response, "success", success) && success;
+    }
+
+    // Ask the store for the latest loader version for this product.
+    bool fetchLatestVersion(std::string& versionOut, std::string& notesOut, std::string& error) {
+        versionOut.clear();
+        notesOut.clear();
+        error.clear();
+        int status = 0;
+        const std::string response =
+            detail::httpGet(apiBase_ + "/api/loader/version?product=" + detail::urlEncode(productSlug_), status, error);
+        if (response.empty()) {
+            if (error.empty()) error = "The license server did not respond.";
+            return false;
+        }
+        bool success = false;
+        if (!detail::jsonBool(response, "success", success) || !success) {
+            if (!detail::jsonString(response, "message", error) || error.empty()) {
+                error = "Could not read the latest loader version.";
+            }
+            return false;
+        }
+        if (!detail::jsonString(response, "version", versionOut) || versionOut.empty()) {
+            error = "The server did not return a loader version.";
+            return false;
+        }
+        detail::jsonString(response, "notes", notesOut);
+        latestVersion_ = versionOut;
+        return true;
+    }
+
     bool valid() const { return valid_; }
     int httpStatus() const { return httpStatus_; }
     const std::string& message() const { return message_; }
@@ -382,10 +532,14 @@ public:
     long long daysLeft() const { return daysLeft_; } // -1 means lifetime / no expiry
     const std::string& hwid() const { return hwid_; }
     const std::string& sessionToken() const { return sessionToken_; }
+    const std::string& loaderVersion() const { return loaderVersion_; }
+    const std::string& latestVersion() const { return latestVersion_; }
 
 private:
     std::string apiBase_;
     std::string productSlug_;
+    std::string loaderVersion_ = "1.0.0";
+    std::string latestVersion_;
     std::string sessionToken_;
     std::string licenseKey_;
     std::string product_;

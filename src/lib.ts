@@ -3,8 +3,53 @@ export interface AppConfig {
   checkoutOpen: boolean;
   stripeTestMode?: boolean;
   discordConfigured: boolean;
+  discordLinkEnabled?: boolean;
+  referralPercent?: number;
   discordInviteUrl: string | null;
   storeUrl: string;
+}
+
+export interface GameStatus {
+  game: 'fortnite' | 'rust' | 'minecraft' | 'roblox';
+  label: string;
+  status: 'undetectable' | 'risk' | 'detected';
+  statusLabel: string;
+  emoji: string;
+  note: string | null;
+  updatedAt: string | null;
+}
+
+export interface StatusResponse {
+  statuses: GameStatus[];
+  online: Record<string, number>;
+  updatedAt: string;
+}
+
+export interface ReviewPublic {
+  id: number;
+  author_name: string;
+  product_name: string;
+  product_slug?: string | null;
+  rating: number;
+  body: string;
+  created_at: string;
+}
+
+export interface ReviewsResponse {
+  reviews: ReviewPublic[];
+  summary: { count: number; average: number };
+}
+
+export interface CheckoutQuote {
+  priceCents: number;
+  discountCents: number;
+  totalCents: number;
+  currency: string;
+  percentOff: number | null;
+  amountOffCents: number | null;
+  code: string | null;
+  source: 'coupon' | 'referral' | null;
+  message: string | null;
 }
 
 export interface ProductPlan {
@@ -39,6 +84,8 @@ export interface Product {
   sort_order?: number;
   download_url?: string | null;
   fulfillment_note?: string | null;
+  bundle?: number;
+  loader_version?: string | null;
   plans: ProductPlan[];
 }
 
@@ -62,6 +109,7 @@ export interface PublicOrder {
   productName: string;
   tierLabel: string;
   amountCents: number;
+  planValueCents?: number;
   currency: string;
   status: 'pending' | 'paid' | 'canceled' | 'failed';
   licenseKey: string | null;
@@ -69,6 +117,16 @@ export interface PublicOrder {
   downloadUrl: string | null;
   fulfillmentNote: string | null;
   discordLinked: boolean;
+  productSlug: string | null;
+  licenseExpiresAt: string | null;
+  licenseDaysLeft: number | null;
+  licenseStatus: 'active' | 'revoked';
+  licenseHwid: string | null;
+  hwidResetAt: string | null;
+  discordUsername: string | null;
+  discordRoleGranted: boolean;
+  loaderVersion: string | null;
+  review: { rating: number; body: string; created_at: string } | null;
   createdAt: string;
   paidAt: string | null;
 }
@@ -126,6 +184,36 @@ export interface AdminOrder {
   paid_at: string | null;
   download_url: string | null;
   fulfillment_note: string | null;
+  discount_cents?: number;
+  coupon_code?: string | null;
+  referral_code?: string | null;
+  license_hwid_reset_at?: string | null;
+  discord_role_granted?: number;
+}
+
+export interface AdminCoupon {
+  id: number;
+  code: string;
+  percent_off: number | null;
+  amount_off_cents: number | null;
+  active: number | boolean;
+  max_uses: number | null;
+  uses: number;
+  expires_at: string | null;
+  note: string | null;
+  created_at: string;
+}
+
+export interface AdminReview {
+  id: number;
+  order_id: number;
+  order_ref: string | null;
+  product_name: string;
+  author_name: string;
+  rating: number;
+  body: string;
+  hidden: number | boolean;
+  created_at: string;
 }
 
 export interface AdminTicket {
@@ -289,6 +377,8 @@ export interface AdminData {
   tickets: AdminTicket[];
   products: Product[];
   guard: GuardOverview;
+  coupons: AdminCoupon[];
+  reviews: AdminReview[];
 }
 
 export interface TicketDetail {

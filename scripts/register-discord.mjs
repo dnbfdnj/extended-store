@@ -42,6 +42,38 @@ const commands = [
     description: 'Show licenses linked to your Discord account',
   },
   {
+    name: 'license',
+    description: 'View license status, reset your device lock, or resend your key by DM',
+  },
+  {
+    name: 'prices',
+    description: 'Show current plans and prices with buy buttons',
+  },
+  {
+    name: 'faq',
+    description: 'Quick answers to common questions',
+    options: [
+      {
+        type: 3,
+        name: 'topic',
+        description: 'Pick a topic (defaults to a quick support summary)',
+        required: false,
+        choices: [
+          { name: 'Payment', value: 'payment' },
+          { name: 'Delivery', value: 'delivery' },
+          { name: 'Loader', value: 'loader' },
+          { name: 'Verification', value: 'verify' },
+          { name: 'Tool status', value: 'status' },
+          { name: 'Refunds', value: 'refund' },
+        ],
+      },
+    ],
+  },
+  {
+    name: 'referral',
+    description: 'Get your referral code and share link (verified members and buyers)',
+  },
+  {
     name: 'support',
     description: 'Open a support ticket with your purchases attached',
     options: [

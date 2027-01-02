@@ -6,7 +6,10 @@ import { getSeasonalTheme } from './seasonal';
 import AdminPage from './pages/AdminPage';
 import Checkout from './pages/Checkout';
 import DevelopersPage from './pages/DevelopersPage';
+import GuidesPage from './pages/GuidesPage';
 import Home from './pages/Home';
+import RefundsPage from './pages/RefundsPage';
+import TermsPage from './pages/TermsPage';
 import OrderPage, { OrderSuccess } from './pages/OrderPage';
 import SupportPage from './pages/SupportPage';
 import TicketPage from './pages/TicketPage';
@@ -130,6 +133,30 @@ export default function App() {
             element={
               <StoreRoute>
                 <VerifyPage />
+              </StoreRoute>
+            }
+          />
+          <Route
+            path="/guides"
+            element={
+              <StoreRoute>
+                <GuidesPage />
+              </StoreRoute>
+            }
+          />
+          <Route
+            path="/terms"
+            element={
+              <StoreRoute>
+                <TermsPage />
+              </StoreRoute>
+            }
+          />
+          <Route
+            path="/refunds"
+            element={
+              <StoreRoute>
+                <RefundsPage />
               </StoreRoute>
             }
           />
